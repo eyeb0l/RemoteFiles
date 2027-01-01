@@ -30,7 +30,7 @@ Detection is `PrivateKeyRedaction` in `RemoteFilesCore`. These are recognized:
 - A whole PEM key encoded as base64, such as `client-key-data` in a kubeconfig or `tls.key` in a Kubernetes secret. A certificate beside it stays visible.
 - The body of an OpenSSH key without its markers.
 
-**A marker isn't enough.** Documentation, tests and this repository's own source mention the markers, so a key needs base64 after its marker: at least 40 characters, on a line with a run of at least 32 that isn't a plain identifier, and which makes up most of that line. A block with an end marker is judged as a whole, and most of it must be key text. One without an end marker, such as a key cut off at the end of a file, ends at its first line that isn't key text.
+**A marker alone in a regular UTF-8 document need not be a key.** Documentation, tests and this repository's own source mention the markers, so a key needs base64 after its marker: at least 40 characters, on a line with a run of at least 32 that isn't a plain identifier, and which makes up most of that line. A block with an end marker is judged as a whole, and most of it must be key text. One without an end marker, such as a key cut off at the end of a file, ends at its first line that isn't key text.
 
 The marker can be surrounded by almost anything real files do: indentation, CRLF, comment and mail prefixes, quoted strings in source code, log timestamps, HTML line breaks, a line flattened with spaces, and JSON with escaped `\n` or `\/`, as in a Google service account file.
 
@@ -50,7 +50,7 @@ These are package trees rather than real servers, so they measure false positive
 
 ## What this doesn't catch
 
-This recognizes key formats. It isn't a secret scanner, and a format it doesn't know is shown as text, as it always was.
+Detection covers specific key formats. Secrets without recognizable markers or bodies can still appear as text.
 
 - JSON Web Keys, WireGuard and age keys, API tokens and passwords aren't recognized.
 - A key in PKCS #8 without its markers isn't recognized, because nothing distinguishes it from other base64.
@@ -58,9 +58,10 @@ This recognizes key formats. It isn't a secret scanner, and a format it doesn't 
 - A key under a prefix longer than the key text beside it, such as a long log prefix, is found only when each line ends with at least 40 characters of the key. Its short last line is found when it starts in the same column as the lines above; under a prefix of varying width it stays visible.
 - A key written with HTML entities in place of its dashes (`&#45;&#45;&#45;&#45;&#45;BEGIN …`) in an `.html` file isn't recognized in the source, and the rendered preview decodes the entities and shows it.
 - An example key in a tutorial is hidden, because it can't be told from a real one. Save the original to read it.
-- UTF-16 or Latin-1 text isn't checked, because it never opens as text. It shows **Can't display this file**.
+- **Open as Text** and **Open with Encoding** check the decoded text before display. UTF-16, Windows-1252, ISO-8859-1 (Latin-1) and Shift-JIS are read-only. Automatic preview and text search use UTF-8.
+- Manual text previews and legacy encodings refuse the whole document if a suspected private-key marker or PuTTY private field remains unmatched. When any key is hidden, the same rule applies even to regular UTF-8 documents, so an incomplete second key cannot be shown beside a masked one.
 - A key in an image or on a PDF page is still visible when you open that file. Text extracted from them for search is checked a page at a time, so the part of a key that continues onto another page can reach a saved index, and OCR can misread a key so that it no longer matches.
-- A `.key` file is unchanged: it has no preview and is never read for search.
+- A file like `server.key` has no automatic preview. **Open as Text** offers a read-only preview up to 2 MiB with the same binary and key checks. It does not add the file to text search.
 - A saved offline copy keeps the file's original bytes in the protected library, as do folders saved offline that happen to include a key. They are hidden when read, not removed.
 - Bytes are in memory while a file is read and decoded, and are then dropped.
 

@@ -32,6 +32,12 @@ struct FileInfoView: View {
     @State private var mode: UInt32 = 0
     @State private var saving = false
     @State private var failure: String?
+    @State private var verificationFailure: PermissionVerificationError?
+
+    private var displayedPermissions: UInt32? {
+        if let verificationFailure { return verificationFailure.actual }
+        return item.permissions
+    }
 
     private var item: RemoteEntry { verified ?? entry }
     private var canInspect: Bool {
@@ -55,6 +61,7 @@ struct FileInfoView: View {
     var body: some View {
         NavigationStack {
             Form {
+                if let failure { Section { Text(failure).foregroundStyle(.red) } }
                 if editing {
                     Section {
                         Text(Self.modeDescription(mode)).monospaced().accessibilityIdentifier("permission-mode")
@@ -72,7 +79,7 @@ struct FileInfoView: View {
                         LabeledContent("Modified", value: item.modifiedAt?.formatted(date: .abbreviated, time: .standard) ?? "Unknown")
                     }.textSelection(.enabled)
                     Section("POSIX Permissions") {
-                        Text(item.permissions.map(Self.modeDescription) ?? "Unavailable").monospaced()
+                        Text(displayedPermissions.map(Self.modeDescription) ?? "Unavailable").monospaced()
                         Button("Change Permissions (chmod)") {
                             guard let current = verified?.permissions else { return }
                             mode = current
@@ -80,7 +87,6 @@ struct FileInfoView: View {
                         }.disabled(manager == nil)
                     }
                 }
-                if let failure { Section { Text(failure).foregroundStyle(.red) } }
             }
             .disabled(saving)
             .navigationTitle(editing ? "Change Permissions" : "Get Info")
@@ -111,6 +117,7 @@ struct FileInfoView: View {
         verified = nil
         editing = false
         failure = nil
+        verificationFailure = nil
         guard canInspect else { return }
         do {
             let current = try await model.service.resolveEntry(profile: profile, path: entry.path)
@@ -133,6 +140,13 @@ struct FileInfoView: View {
             try await service.setPermissions(profile: profile, entry: current, permissions: mode)
             model.itemsChanged(on: profile.id, in: [RemotePath.parent(of: current.path)])
             dismiss()
+        } catch let error as PermissionVerificationError {
+            verified = nil
+            editing = false
+            verificationFailure = error
+            failure = error.localizedDescription
+            model.handle(error, profile: profile)
+            model.itemsChanged(on: profile.id, in: [RemotePath.parent(of: current.path)])
         } catch {
             failure = error.localizedDescription
             model.handle(error, profile: profile)

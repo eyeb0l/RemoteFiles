@@ -16,7 +16,7 @@ public enum DocumentKind: Equatable, Sendable {
 public enum DocumentPreview: Equatable, Sendable {
     /// `hiddenKeys` counts the private keys `PrivateKeyRedaction` hid in the text.
     case text(String, markdown: Bool, hiddenKeys: Int = 0)
-    /// The file is nothing but private keys, so none of its text is kept.
+    /// Only private keys or a marker that could not be safely masked. Keep no text.
     case privateKey
     case empty
     case unsupportedFileType
@@ -58,26 +58,20 @@ public enum ReaderEncoding: String, CaseIterable, Sendable {
             guard data.count.isMultiple(of: 2), self != .utf16 || little || big,
                   !(little && self == .utf16BE), !(big && self == .utf16LE) else { return nil }
             encoding = little || self == .utf16LE ? .utf16LittleEndian : .utf16BigEndian
-            // A wrong byte order must not turn a key into reversible, unredacted gibberish.
-            // Check the ASCII envelope too, including NUL-padded ASCII in BOM-less UTF-16.
+            // Validate decoded scalars. In Cyrillic, for example, both bytes of a
+            // printable code unit can look like ASCII control characters.
+            guard let decoded = String(data: data.dropFirst(little || big ? 2 : 0), encoding: encoding),
+                  !decoded.unicodeScalars.contains("\u{fffd}") else { return nil }
             if !little && !big {
-                // With no BOM, a run of raw control bytes can otherwise masquerade as printable
-                // code units (for example 00 01 02 03). Allow the high zero byte of ASCII text.
-                var controls = 0
-                for byte in data {
-                    if byte < 32 && byte != 9 && byte != 10 && byte != 13 {
-                        controls += 1
-                        if controls > data.count / 2 { return nil }
-                    }
-                }
+                // A wrong byte order must not turn a key into reversible gibberish.
                 let envelope = String(decoding: data.filter { $0 != 0 }, as: UTF8.self)
-                if PrivateKeyRedaction.hasKeyMarker(envelope) || PrivateKeyRedaction.redact(envelope).hiddenKeys > 0 {
-                    guard let decoded = String(data: data, encoding: encoding),
-                          PrivateKeyRedaction.redact(decoded).hiddenKeys > 0 else { return nil }
-                    return decoded
+                if PrivateKeyRedaction.hasKeyMarker(envelope) || PrivateKeyRedaction.hasPuTTYPrivateField(envelope)
+                    || PrivateKeyRedaction.redact(envelope).hiddenKeys > 0 {
+                    guard PrivateKeyRedaction.hasKeyMarker(decoded) || PrivateKeyRedaction.hasPuTTYPrivateField(decoded)
+                            || PrivateKeyRedaction.redact(decoded).hiddenKeys > 0 else { return nil }
                 }
             }
-            return String(data: data.dropFirst(little || big ? 2 : 0), encoding: encoding)
+            return decoded
         }
         guard !little, !big else { return nil }
         return String(data: data, encoding: encoding)
@@ -136,9 +130,9 @@ public enum DocumentPolicy {
     public static func decode(_ data: Data, filename: String, maxBytes: Int = previewByteLimit,
                               encoding: ReaderEncoding = .utf8, openAsText: Bool = false) -> DocumentPreview {
         guard data.count <= max(0, maxBytes) else { return .tooLarge }
-        guard !data.isEmpty else { return .empty }
         let kind = kind(filename: filename)
         guard kind == .plainText || kind.hasRenderedMode || (openAsText && kind == .unsupported) else { return .unsupportedFileType }
+        guard !data.isEmpty else { return .empty }
         // Check Unicode scalars, not raw bytes: ASCII characters in UTF-16 contain a zero byte.
         // A binary plist or archive may otherwise look like printable pairs of UTF-16 bytes.
         guard !data.starts(with: "bplist00".utf8), !data.starts(with: [0x50, 0x4b, 3, 4]),
@@ -155,12 +149,8 @@ public enum DocumentPolicy {
         guard !text.isEmpty else { return .empty }
         // Every text route comes through here, so a key is gone before any view, cache or index
         // sees it, and before a search clips the text to its budget.
-        let redacted = PrivateKeyRedaction.redact(text)
-        if redacted.isOnlyKeys { return .privateKey }
-        // For an explicit fallback, fail closed on an unfamiliar or incomplete key block that
-        // couldn't be masked. The ordinary UTF-8 document route still allows marker examples.
-        if (openAsText || encoding != .utf8), redacted.hiddenKeys == 0,
-           PrivateKeyRedaction.hasKeyMarker(text) || PrivateKeyRedaction.hasPuTTYPrivateField(text) { return .privateKey }
+        let redacted = PrivateKeyRedaction.redact(text, refuseBareMarkers: openAsText || encoding != .utf8)
+        if redacted.isOnlyKeys || redacted.hasUnresolvedMarker { return .privateKey }
         return .text(redacted.text, markdown: kind == .markdown, hiddenKeys: redacted.hiddenKeys)
     }
 

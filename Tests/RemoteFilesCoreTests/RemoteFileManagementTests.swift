@@ -403,6 +403,30 @@ private final class Kept: @unchecked Sendable {
 }
 
 extension RemoteFileManagementTests {
+    func testChmodVerifiesAllBitsAndNeverRepeatsAnAcceptedWrite() async throws {
+        let entry = RemoteEntry(name: "file", path: "/file", kind: .file, permissions: 0o4644)
+        for actual: UInt32? in [0o4755, 0o755, 0o4644, nil] {
+            var writes: [UInt32] = [], reads = 0
+            do {
+                try await SFTPRemoteFileService.changePermissions(of: entry, to: 0o755) { mode in
+                    writes.append(mode)
+                } lstat: {
+                    reads += 1
+                    if reads == 1 { return entry }
+                    guard let actual else { throw RemoteFileError.permissionDenied }
+                    return RemoteEntry(name: entry.name, path: entry.path, kind: .file, permissions: actual)
+                }
+                XCTAssertEqual(actual, 0o4755)
+            } catch let error as PermissionVerificationError {
+                XCTAssertNotEqual(actual, 0o4755)
+                XCTAssertEqual(error, PermissionVerificationError(expected: 0o4755, actual: actual))
+                XCTAssertTrue(error.localizedDescription.contains("Refresh"))
+            }
+            XCTAssertEqual(writes, [0o4755])
+            XCTAssertEqual(reads, 2)
+        }
+    }
+
     func testDemoChmodPreservesContentsRefusesLinksAndStaleModes() async throws {
         let listing = try await service.listDirectory(profile: profile, path: "/Projects")
         let entry = try XCTUnwrap(listing.entries.first { $0.name == "Example.swift" })

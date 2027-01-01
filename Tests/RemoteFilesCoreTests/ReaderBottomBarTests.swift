@@ -4,7 +4,7 @@ import SwiftUI
 import UIKit
 import WebKit
 @testable import RemoteFilesUI
-import RemoteFilesCore
+@testable import RemoteFilesCore
 
 @MainActor @Observable private final class BottomBarProbe {
     /// Stands for any reader state that isn't the reading mode, such as `loading` or `loadedAt`.
@@ -154,8 +154,8 @@ private struct ExternalModeFixture: View {
                                             authMethod: .password, startingDirectory: "/sensitive-path")
     private let service = DemoRemoteFileService(delayNanoseconds: 0)
 
-    private func makeModel() throws -> AppModel {
-        let model = try AppModel(directory: temporaryURL(), fileService: service)
+    private func makeModel(using replacement: (any RemoteFileService)? = nil) throws -> AppModel {
+        let model = try AppModel(directory: temporaryURL(), fileService: replacement ?? service)
         model.metadata.connections = [profile]
         model.markConnected(profile.id)
         // As in PlaybackTests, request SwiftUI's automation tree only for this hosted test.
@@ -198,6 +198,46 @@ private struct ExternalModeFixture: View {
         XCTAssertTrue(control.accessibilityActivate(), label)
     }
 
+    // Keep focus observation on a sibling. Rebuilding the view that publishes
+    // the scene value from its own updates creates a SwiftUI focus feedback loop.
+    private struct CommandObserver: View {
+        let observe: (ReaderCommandActions?) -> Void
+        @FocusedValue(\.readerCommands) private var actions
+        var body: some View {
+            Color.clear.onChange(of: actions, initial: true) { _, value in observe(value) }
+        }
+    }
+
+    func testManualUTF8FallbackDisablesToolbarAndKeyboardEditing() async throws {
+        let model = try makeModel()
+        for suffix in ["service", "custom"] {
+            let path = "/Projects/" + UUID().uuidString + "." + suffix
+            _ = try await service.saveFile(profile: profile, path: path, contents: Data("hello".utf8), expecting: .absent, limit: 5)
+            let entry = try await service.resolveEntry(profile: profile, path: path)
+            model.routes = [.file(profile.id, entry)]
+            var commands: ReaderCommandActions?
+            let window = try TestWindow.show(NavigationStack {
+                ReaderView(model: model, profile: profile, entry: entry)
+            }.background { CommandObserver { commands = $0 } })
+            defer { window.close() }
+            if suffix == "custom" { try await press("Open as Text", in: window) }
+            try await waitUntil("Reader text for \(suffix)") {
+                window.views(SourceTextView.self).contains { $0.text == "hello" }
+            }
+            try await waitUntil("Reader commands for \(suffix)", within: .seconds(15)) {
+                commands?.find != nil && commands?.context.contains(path) == true
+            }
+            if suffix == "custom" {
+                _ = try await element("Open as Text is read-only. Editing requires a supported text file.", in: window)
+            } else {
+                _ = try await element("Edit", in: window)
+            }
+            XCTAssertEqual(commands?.edit != nil, suffix == "service")
+            XCTAssertEqual(elements(in: window).contains { $0.accessibilityLabel == "Edit" }, suffix == "service")
+            _ = try await service.deleteItems(profile: profile, items: [.init(path: path, kind: .file)]) { _ in }
+        }
+    }
+
     func testOpenAsTextThenChooseLegacyEncoding() async throws {
         let model = try makeModel()
         let path = "/Projects/" + UUID().uuidString + ".custom"
@@ -236,6 +276,35 @@ private struct ExternalModeFixture: View {
             try await self.service.resolveEntry(profile: self.profile, path: path).permissions == 0o744
         }
         _ = try await service.deleteItems(profile: profile, items: [.init(path: path, kind: .file)]) { _ in }
+    }
+
+    private struct MismatchedModeService: FakeFileService, RemotePermissionChanging {
+        let entry = RemoteEntry(name: "test", path: "/test", kind: .file, permissions: 0o4644)
+        func resolveEntry(profile: ConnectionProfile, path: String) async throws -> RemoteEntry { entry }
+        func setPermissions(profile: ConnectionProfile, entry: RemoteEntry, permissions: UInt32) async throws {
+            throw PermissionVerificationError(expected: permissions, actual: permissions & 0o777)
+        }
+        func deleteItems(profile: ConnectionProfile, items: [RemoteDeleteItem],
+                         progress: @escaping RemoteDeleteProgressHandler) async throws -> RemoteDeleteOutcome {
+            throw RemoteFileError.unsupportedFile
+        }
+        func moveItems(profile: ConnectionProfile, moves: [RemoteMove]) async throws -> [RemoteMoveResult] {
+            throw RemoteFileError.unsupportedFile
+        }
+    }
+
+    func testGetInfoShowsTheReportedModeWhenSpecialBitsWereDropped() async throws {
+        let manager = MismatchedModeService()
+        let model = try makeModel(using: manager)
+        let window = try TestWindow.show(FileInfoView(model: model, profile: profile, entry: manager.entry))
+        defer { window.close() }
+        try await press("Change Permissions (chmod)", in: window)
+        try await press("Owner Execute", in: window)
+        try await press("Save", in: window)
+        let error = PermissionVerificationError(expected: 0o4744, actual: 0o744)
+        _ = try await element(error.localizedDescription, in: window)
+        _ = try await element("rwxr--r-- (0744)", in: window)
+        XCTAssertFalse(elements(in: window).contains { $0.accessibilityLabel == "Save" })
     }
 
     func testSettingsHelpAndRedactedExpiringDiagnostics() async throws {

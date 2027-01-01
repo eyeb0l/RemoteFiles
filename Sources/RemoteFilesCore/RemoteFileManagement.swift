@@ -246,8 +246,25 @@ extension ManagedPath {
 /// A separate capability so read-only transports and managers without chmod never offer Save.
 public protocol RemotePermissionChanging: RemoteFileManaging {
     /// Change only the nine access bits of this exact listing entry, preserving any special bits.
-    /// Files and directories only. A symlink or a redirected parent must be refused.
+    /// Files and directories only. Refuse symlinks and redirected parents at preflight.
+    /// In SFTP v3, LSTAT and path-based SETSTAT are not atomic. A concurrent swap after
+    /// LSTAT can redirect the write. Read the mode back before reporting success, and
+    /// never repeat the write automatically if verification fails.
     func setPermissions(profile: ConnectionProfile, entry: RemoteEntry, permissions: UInt32) async throws
+}
+
+/// SETSTAT succeeded, but the server did not confirm the requested mode.
+public struct PermissionVerificationError: LocalizedError, Equatable, Sendable {
+    public let expected: UInt32
+    public let actual: UInt32?
+
+    public var errorDescription: String? {
+        if let actual {
+            let modes = String(format: "%04o instead of %04o", actual, expected)
+            return "The server accepted the change but reported permissions of \(modes). Refresh the folder before making another change."
+        }
+        return "The server accepted the change, but the new permissions couldn’t be verified. Refresh the folder before making another change."
+    }
 }
 
 extension RemoteEntry {

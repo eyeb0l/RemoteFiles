@@ -118,8 +118,8 @@ struct ReaderView: View {
             } else if let preview, model.isForeground {
                 switch preview {
                 case .text(let text, let markdown, let hiddenKeys):
-                    if !encoding.allowsEditing {
-                        Text("\(encoding.rawValue) · Read-only. Editing requires UTF-8.")
+                    if let readOnlyReason {
+                        Text(readOnlyReason)
                             .font(.footnote).foregroundStyle(.secondary).padding(.vertical, 4)
                     }
                     if hiddenKeys > 0 { HiddenPrivateKeyNotice(count: hiddenKeys, saveAction: "Save Original to Files") }
@@ -209,7 +209,7 @@ struct ReaderView: View {
         }
         .background(Color(uiColor: .systemBackground))
         .sheet(isPresented: $showingInfo) {
-            FileInfoView(model: model, profile: profile, entry: entry, readOnly: error != nil || !encoding.allowsEditing)
+            FileInfoView(model: model, profile: profile, entry: entry, readOnly: error != nil || readOnlyReason != nil)
         }
         .sheet(isPresented: $choosingEncoding) {
             NavigationStack {
@@ -219,7 +219,7 @@ struct ReaderView: View {
                             Button(choice.rawValue) { choosingEncoding = false; reopen(as: choice) }
                         }
                     } footer: {
-                        Text("Other encodings open read-only. Editing requires UTF-8.")
+                        Text(openAsText ? "Open as Text is read-only in every encoding." : "Other encodings open read-only. Editing requires UTF-8.")
                     }
                 }
                 .navigationTitle("Open with Encoding")
@@ -315,7 +315,7 @@ struct ReaderView: View {
             Button("OK", role: .cancel) {}
         } message: { Text($0) }
         .onChange(of: model.lastSave?.id) { _, _ in
-            guard encoding.allowsEditing, let save = model.lastSave, save.file == file else { return }
+            guard readOnlyReason == nil, let save = model.lastSave, save.file == file else { return }
             Task { await showSaved(save.bytes, version: save.version) }
         }
         .alert("Restore unsaved changes?", item: $recovery) { found in
@@ -396,15 +396,19 @@ struct ReaderView: View {
         if canEdit, model.canEditFiles, !preparingEdit { actions.edit = { beginEditing() } }
         return actions
     }
-    /// Text the reader shows in full can be edited: not media, not a file whose keys it hides, and not one
-    /// with lines so long a text view can't keep up.
+    /// A manual preview has no matching editor conflict-comparison route.
+    private var readOnlyReason: String? {
+        if !encoding.allowsEditing { return "\(encoding.rawValue) · Read-only. Editing requires UTF-8." }
+        if openAsText { return "Open as Text is read-only. Editing requires a supported text file." }
+        return nil
+    }
     private var canEdit: Bool { showsEditableText && editObstacle == nil }
     private var showsEditableText: Bool { model.fileEditor != nil && !loadsOwnContent && showsText }
     /// Why text on screen can't be edited from here, for the menu to say. A save is checked against the
     /// version that was read, so text is edited only when the server has just given it with one.
     private var editObstacle: String? {
         guard showsEditableText else { return nil }
-        if !encoding.allowsEditing { return "Read-only · Editing requires UTF-8" }
+        if let readOnlyReason { return readOnlyReason }
         return Self.editObstacle(refusal: editRefusal, fromSavedSearch: entry.canonicalRoot != nil, stale: error != nil, version: displayedVersion)
     }
     static func editObstacle(refusal: DocumentEditing.Refusal?, fromSavedSearch: Bool, stale: Bool, version: RemoteFileVersion?) -> String? {
