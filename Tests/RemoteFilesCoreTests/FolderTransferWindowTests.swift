@@ -815,15 +815,20 @@ final class FolderTransferWindowTests: XCTestCase {
         let manager = try FolderTransferManager(directory: directory ?? temporaryURL())
         manager.availableBytes = { _ in Int64.max }
         manager.setForeground(true, sceneID: UUID())
+        try run(job, source: source, on: server, using: manager)
+        return (manager, job)
+    }
+
+    private func run(_ job: FolderTransfer, source: URL? = nil, on server: WindowServer, using manager: FolderTransferManager,
+                     review: FolderUploadReview? = nil) throws {
         try FolderTransferWorker.$sampling.withValue(server.timeline?.sampling) {
-            try manager.start(job, source: source, service: server)
+            try manager.start(job, source: source, service: server, review: review)
         }
         addTeardownBlock { @MainActor in
             if let active = manager.activeID { manager.cancel(active) }
             await server.releaseAll()
             try await waitUntil { manager.activeID == nil }
         }
-        return (manager, job)
     }
 
     // Stop after sealing the root. A previous attempt may have charged the
@@ -1386,6 +1391,31 @@ final class FolderTransferWindowTests: XCTestCase {
         return source
     }
 
+    /// Pause an upload with `done` files published and its next hundred waiting to send their OPEN, or for the
+    /// reply to their WRITE. Only the second leaves files in doubt.
+    private func pausedUpload(_ count: Int, done: Int = 0, inDoubt: Bool = false, directory: URL? = nil)
+        async throws -> (FolderTransferManager, FolderTransfer, WindowServer.Folder) {
+        let server = WindowServer(count: count, bytes: 1024)
+        if !inDoubt { await server.holdOpens() }
+        let (manager, _) = try start(server, direction: .upload, source: uploadSource(count), directory: directory)
+        try await waitUntil("the starting width") { await server.held == 100 }
+        if done > 0 {
+            await server.releaseHeld(done)
+            try await waitUntil("the files after them") {
+                let held = await server.held, published = await server.published.count
+                return held == 100 && published == done
+            }
+        }
+        manager.pause(try XCTUnwrap(manager.activeID))
+        await server.releaseAll()
+        try await waitUntil { manager.activeID == nil }
+        let job = try XCTUnwrap(manager.items.first), folder = await server.folder
+        XCTAssertEqual(job.state, .paused)
+        XCTAssertEqual(job.completedFiles, done)
+        XCTAssertEqual(job.awaitingConfirmation, inDoubt ? 100 : 0)
+        return (manager, job, folder)
+    }
+
     /// Publish a hundred files, then hold the first hundred that can widen the window.
     private func readyToWiden(_ server: WindowServer, _ timeline: WindowTimeline) async throws {
         try await waitUntil("the starting width") { await server.held == 100 }
@@ -1398,9 +1428,23 @@ final class FolderTransferWindowTests: XCTestCase {
     }
 
     func testALargeUploadStopsAtTheJournalsRecoveryLimit() async throws {
+        for restored in [false, true] {
+            try await checkWidestUpload(restored: restored)
+        }
+    }
+
+    private func checkWidestUpload(restored: Bool) async throws {
         let timeline = WindowTimeline(), count = 640, directory = temporaryURL()
-        let server = WindowServer(count: count, bytes: 1024, handles: FolderFileWindow.maximum, timeline: timeline)
-        let (manager, job) = try start(server, direction: .upload, source: uploadSource(count), directory: directory)
+        let server: WindowServer, manager: FolderTransferManager, job: FolderTransfer
+        if restored {
+            let folder: WindowServer.Folder
+            (manager, job, folder) = try await pausedUpload(count, directory: directory)
+            server = WindowServer(count: count, bytes: 1024, handles: FolderFileWindow.maximum, timeline: timeline, holding: folder)
+            try run(job, on: server, using: manager)
+        } else {
+            server = WindowServer(count: count, bytes: 1024, handles: FolderFileWindow.maximum, timeline: timeline)
+            (manager, job) = try start(server, direction: .upload, source: uploadSource(count), directory: directory)
+        }
         try await readyToWiden(server, timeline)
         for _ in 0..<2 {
             await server.releaseHeld()
@@ -1429,13 +1473,76 @@ final class FolderTransferWindowTests: XCTestCase {
         XCTAssertEqual(manager.items.first?.completedFiles, count)
         XCTAssertEqual(attempts.count, count)
         XCTAssertTrue(attempts.values.allSatisfy { $0 == 1 })
+        // The whole first page had started, and none of it holds the rest back.
+        let resumed = await server.resumed
+        XCTAssertEqual(resumed, restored ? 128 : 0)
+    }
+
+    func testARestoredUploadWithoutATimedMarkerKeepsTheOrdinaryWindow() async throws {
+        let (manager, job, folder) = try await pausedUpload(200)
+        let server = WindowServer(count: 200, bytes: 1024, timeline: WindowTimeline(), holding: folder, timesRequests: false)
+        try run(job, on: server, using: manager)
+        try await waitUntil("every file in turn") {
+            if await server.held >= min(32, 200 - server.published.count) { await server.releaseHeld() }
+            return manager.activeID == nil
+        }
+        let most = await server.mostHeld
+        XCTAssertEqual(most, 32)
+        XCTAssertEqual(manager.items.first?.state, .completed, manager.items.first?.message ?? "")
+    }
+
+    func testARestoredUploadNeedsFiveHundredFilesLeftToPassAHundred() async throws {
+        let (manager, job, folder) = try await pausedUpload(600, done: 100)
+        let server = WindowServer(count: 600, bytes: 1024, handles: FolderFileWindow.maximum, timeline: WindowTimeline(), holding: folder)
+        try run(job, on: server, using: manager)
+        try await waitUntil("every file in turn") {
+            if await server.held >= min(100, 600 - server.published.count) { await server.releaseHeld() }
+            return manager.activeID == nil
+        }
+        let most = await server.mostHeld, attempts = await server.attempts
+        XCTAssertEqual(most, 100)
+        XCTAssertEqual(attempts.count, 500)
+        XCTAssertTrue(attempts.values.allSatisfy { $0 == 1 })
+        XCTAssertEqual(manager.items.first?.state, .completed, manager.items.first?.message ?? "")
+        XCTAssertEqual(manager.items.first?.completedFiles, 600)
+    }
+
+    func testARecoveredUploadWidensOnlyAfterItsResultsAreSaved() async throws {
+        let (manager, job, folder) = try await pausedUpload(300, inDoubt: true)
+        let server = WindowServer(count: 300, bytes: 1024, timeline: WindowTimeline(), holding: folder)
+        // A plain retry still sends nothing.
+        try run(job, on: server, using: manager)
+        try await waitUntil { manager.activeID == nil }
+        let refused = await server.attempts
+        XCTAssertTrue(refused.isEmpty)
+        let review = try await manager.reviewUpload(job.id)
+        XCTAssertEqual(review.entries.count, 100)
+        try run(XCTUnwrap(manager.items.first), on: server, using: manager, review: review)
+        try await waitUntil("a hundred uploads") { await server.held == 100 }
+        XCTAssertEqual(manager.items.first?.awaitingConfirmation, 0)
+        let reviewed = await server.reconciled
+        XCTAssertEqual(reviewed, 100)
+        await server.releaseAll()
+        try await waitUntil { manager.activeID == nil }
+        let attempts = await server.attempts
+        XCTAssertEqual(attempts.count, 300)
+        XCTAssertTrue(attempts.values.allSatisfy { $0 == 1 })
+        XCTAssertEqual(manager.items.first?.state, .completed, manager.items.first?.message ?? "")
     }
 
     func testUploadsRefusedByAFullServerWaitForTheOthersAndAreTriedOnceMore() async throws {
-        for (count, handles) in [(128, 64), (640, 110)] {
+        for (count, handles, restored) in [(128, 64, false), (640, 110, false), (128, 64, true), (640, 110, true)] {
             let timeline = WindowTimeline()
-            let server = WindowServer(count: count, bytes: 1024, handles: handles, timeline: timeline)
-            let (manager, _) = try start(server, direction: .upload, source: uploadSource(count))
+            let server: WindowServer, manager: FolderTransferManager
+            if restored {
+                let (paused, job, folder) = try await pausedUpload(count)
+                manager = paused
+                server = WindowServer(count: count, bytes: 1024, handles: handles, timeline: timeline, holding: folder)
+                try run(job, on: server, using: manager)
+            } else {
+                server = WindowServer(count: count, bytes: 1024, handles: handles, timeline: timeline)
+                manager = try start(server, direction: .upload, source: uploadSource(count)).0
+            }
             if handles > 100 {
                 try await readyToWiden(server, timeline)
                 await server.releaseHeld()
@@ -1874,6 +1981,14 @@ private actor WindowServer: FolderTransferService, FolderTransferTimingReporting
     private(set) var overlappedRetry = false
     private(set) var marker: UUID?
     private(set) var published: Set<UUID> = []
+    /// What an earlier connection left on the server.
+    typealias Folder = (marker: UUID?, published: Set<UUID>)
+    var folder: Folder { (marker, published) }
+    private let restored: Bool
+    private let timesRequests: Bool
+    private(set) var resumed = 0
+    private(set) var reconciled = 0
+    private var holdingOpens = false
     private(set) var sizeQueue: SizeProbeQueue?
     private var pendingWalks: [CheckedContinuation<Void, Never>] = []
     private var reservation: UInt64 = 0
@@ -1894,7 +2009,8 @@ private actor WindowServer: FolderTransferService, FolderTransferTimingReporting
 
     init(count: Int, bytes: Int, handles: Int = 100, errors: Bool = false, timeline: WindowTimeline? = nil,
          child: Bool = false, denyChild: Bool = false, failListing: Bool = false, sizeQueue: SizeProbeQueue? = nil,
-         refusing: [Int: SFTPStatusCode] = [:], leavesNames: Bool = false) {
+         refusing: [Int: SFTPStatusCode] = [:], leavesNames: Bool = false, holding folder: Folder? = nil,
+         timesRequests: Bool = true) {
         self.count = count
         self.bytes = bytes
         self.handles = handles
@@ -1906,6 +2022,10 @@ private actor WindowServer: FolderTransferService, FolderTransferTimingReporting
         self.sizeQueue = sizeQueue
         self.refusing = refusing
         self.leavesNames = leavesNames
+        self.timesRequests = timesRequests
+        restored = folder != nil
+        marker = folder?.marker
+        published = folder?.published ?? []
     }
 
     private func hold() async throws {
@@ -1939,6 +2059,8 @@ private actor WindowServer: FolderTransferService, FolderTransferTimingReporting
         releaseCheck()
         releaseRefusals()
     }
+    /// Hold each upload before it asks to create its file, not at its WRITE.
+    func holdOpens() { holdingOpens = true }
     func holdRefusals() { holdingRefusals = true }
     func releaseRefusals() {
         holdingRefusals = false
@@ -1993,7 +2115,11 @@ private actor WindowServer: FolderTransferService, FolderTransferTimingReporting
         marker = id
         folderTiming.record(lookup: .milliseconds(150), followUp: .milliseconds(155))
     }
-    func confirm(_ path: String, id: UUID) async throws -> Bool { path == "/srv/Bundle" && marker == id }
+    func confirm(_ path: String, id: UUID) async throws -> Bool {
+        guard path == "/srv/Bundle", marker == id else { return false }
+        if timesRequests { folderTiming.record(lookup: .milliseconds(150), followUp: .milliseconds(155)) }
+        return true
+    }
     func release(_ path: String, id: UUID) async throws {
         XCTAssertEqual(path, "/srv/Bundle")
         XCTAssertEqual(marker, id)
@@ -2002,8 +2128,13 @@ private actor WindowServer: FolderTransferService, FolderTransferTimingReporting
     }
     func reconcile(_ members: [FolderMember], in locations: FolderLocal,
                    directories: [Data: UUID]) async throws -> [UUID: FolderPublicationResult] {
-        XCTFail("A fresh folder job must not attempt publication recovery")
-        throw FolderTransferFailure.invalid
+        guard restored else {
+            XCTFail("A fresh folder job must not attempt publication recovery")
+            throw FolderTransferFailure.invalid
+        }
+        XCTAssertTrue(attempts.isEmpty, "Nothing is sent before the review")
+        reconciled += members.count
+        return Dictionary(uniqueKeysWithValues: members.map { ($0.id, .absent) })
     }
     func directoryNow() -> ContinuousClock.Instant {
         let now = sizeQueue?.joined() ?? .now
@@ -2105,7 +2236,8 @@ private actor WindowServer: FolderTransferService, FolderTransferTimingReporting
              progress: @escaping DownloadProgressHandler) async throws -> RemoteEntry {
         let index = try begin(path)
         XCTAssertNotNil(marker)
-        XCTAssertFalse(resume)
+        XCTAssertTrue(restored || !resume)
+        if resume { resumed += 1 }
         XCTAssertEqual(try Data(contentsOf: url), Self.payload(index, count: bytes))
         XCTAssertEqual(version.size, UInt64(bytes))
         if errors && index < 2 {
@@ -2116,6 +2248,7 @@ private actor WindowServer: FolderTransferService, FolderTransferTimingReporting
             throw RemoteUploadError.refused
         }
         if attempts[index] != 1 && !draining.isEmpty { overlappedRetry = true }
+        if holdingOpens { try await hold() }
         guard !leftNames.contains(id) else { throw RemoteUploadError.destinationExists(UploadRequest.partialName(for: id)) }
         try await attempt.beforeCreation()
         attempt.requestingCreation()
@@ -2137,7 +2270,7 @@ private actor WindowServer: FolderTransferService, FolderTransferTimingReporting
         }
         await progress(.init(totalBytes: version.size))
         // The WRITE is held.
-        try await hold()
+        if !holdingOpens { try await hold() }
         await progress(.init(receivedBytes: version.size, totalBytes: version.size))
         try await attempt.beforePublication()
         attempt.requestingPublication()
