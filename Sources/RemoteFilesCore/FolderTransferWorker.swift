@@ -1863,7 +1863,8 @@ extension FolderTransferWorker {
                 }
                 try Task.checkCancellation()
                 guard !receipt.invalidated else { throw RemoteResourceError.changed }
-                guard let size = try locations.published(member, publish: true, parent: proof)
+                // The date read beside the bytes, which the listing may have left out.
+                guard let size = try locations.published(member, publish: true, date: entry.modifiedAt, parent: proof)
                 else { throw FolderTransferFailure.invalid }
                 member.bytes = size
                 if member.size == nil { member.size = member.bytes }

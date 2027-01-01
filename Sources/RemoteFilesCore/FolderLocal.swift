@@ -265,11 +265,22 @@ struct FolderLocal: Sendable {
         }
     }
 
+    /// SFTP v3 dates are whole seconds in a UInt32. Servers without a usable time send zero
+    /// or all ones, so keep the time of saving for those, as for no date at all.
+    private static func setModificationDate(_ date: Date?, on file: URL) throws {
+        guard let date, let seconds = UInt32(exactly: date.timeIntervalSince1970),
+              seconds > 0, seconds < .max else { return }
+        let times = [timespec(tv_sec: 0, tv_nsec: Int(UTIME_OMIT)), timespec(tv_sec: Int(seconds), tv_nsec: 0)]
+        guard utimensat(AT_FDCWD, file.path, times, AT_SYMLINK_NOFOLLOW) == 0 else { throw systemFailure() }
+    }
+
     /// linkat is an exclusive, atomic publication on the same private volume.
     /// The private name survives until the ledger commits. After a crash, only
     /// the exact same inode under *both* names proves an earlier publication.
     /// The private alias is removed before export, never returned to the user.
-    func published(_ member: FolderMember, publish: Bool, parent expected: DownloadParent) throws -> UInt64? {
+    /// Both names share the date, so the final one never exists without it.
+    func published(_ member: FolderMember, publish: Bool, date: Date? = nil,
+                   parent expected: DownloadParent) throws -> UInt64? {
         let temporary = partial(member)
         return try withParent(of: member, checking: expected) { parent, name in
             var saved = stat()
@@ -283,6 +294,7 @@ struct FolderLocal: Sendable {
             if publish {
                 guard saved.st_nlink == 1, member.size == nil || member.size == size else { throw FolderTransferFailure.conflict }
                 try FileManager.default.protect(temporary)
+                try Self.setModificationDate(date, on: temporary)
                 guard linkat(AT_FDCWD, temporary.path, parent, name, 0) == 0 else { throw Self.systemFailure() }
                 return size
             }

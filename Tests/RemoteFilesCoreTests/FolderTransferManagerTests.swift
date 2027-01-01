@@ -598,6 +598,7 @@ final class FolderTransferManagerTests: XCTestCase {
         try editLedger(locations, "UPDATE members SET state='started', bytes='0' WHERE path='file'")
         let file = try member("file", in: locations)
         try files.removeItem(at: locations.file(file))
+        try assertDated(locations.partial(file))
         let server = FolderServer(locations, files: ["file": Data([1, 2, 3])])
         let (queue, result) = try await restart(item, in: directory, using: server)
         XCTAssertEqual(result.state, .completed, result.message ?? "")
@@ -3467,7 +3468,8 @@ extension FolderTransferManagerTests {
             if fileState == .complete {
                 try Data([1, 2, 3]).write(to: locations.partial(file), options: [.protected])
                 let proof = try locations.downloadParent(of: file, in: store)
-                XCTAssertEqual(try locations.published(file, publish: true, parent: proof), 3)
+                XCTAssertEqual(try locations.published(file, publish: true, date: file.modifiedAt, parent: proof), 3)
+                try assertDated(locations.file(file))
                 file.state = .complete
                 file.bytes = 3
                 file.versionSize = file.size
@@ -3711,6 +3713,7 @@ extension FolderTransferManagerTests {
                 XCTAssertEqual(result.bytes, 3)
                 XCTAssertEqual(try member("file", in: locations).state, .complete)
                 XCTAssertEqual(try inode(of: final), held)
+                try assertDated(final)
                 XCTAssertEqual(try Data(contentsOf: final), Data([1, 2, 3]))
                 XCTAssertFalse(files.fileExists(atPath: partial.path))
                 let attributes = try files.attributesOfItem(atPath: final.path)
@@ -4032,6 +4035,7 @@ extension FolderTransferManagerTests {
             let root = try queue.completedURL(item.id)
             XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent("file")), Data([1, 2, 3]))
             XCTAssertEqual(try inode(of: final), identity)
+            try assertDated(final)
             let attributes = try files.attributesOfItem(atPath: final.path)
             XCTAssertEqual((attributes[.referenceCount] as? NSNumber)?.intValue, 1)
             XCTAssertFalse(files.fileExists(atPath: scratch.path))
