@@ -2,9 +2,10 @@ import Darwin
 import Foundation
 import os
 
-/// Root probes select the first window, or a retried download's first file. A
-/// job then follows the delay of its own small READs or WRITEs: wider while
-/// they come straight back and narrower once they queue.
+/// Root probes, or a retried download's first file, time the route. A fresh
+/// job may start wide on a distant one, and a retry always starts at the
+/// ordinary width. Both then follow the delay of their own small READs or
+/// WRITEs: wider while they come straight back and narrower once they queue.
 struct FolderFileWindow {
     static let ordinary = 32
     // At most 128 active publication intents and one file fewer than a
@@ -32,9 +33,13 @@ struct FolderFileWindow {
     private(set) var expanded = false
     var adaptive: Bool { queueing != nil }
 
-    init(fixed: (files: Int, bytes: Int)? = nil, activity: Activity = .shared,
+    /// The attempt before may have failed because its window was too wide for the server.
+    private let restoring: Bool
+
+    init(fixed: (files: Int, bytes: Int)? = nil, restoring: Bool = false, activity: Activity = .shared,
          clock: @escaping @Sendable () -> ContinuousClock.Instant = { .now }, capacity: (@Sendable () -> Int)? = nil) {
         self.clock = clock
+        self.restoring = restoring
         self.activity = activity
         self.capacity = capacity ?? { FolderFileWindow.localCapacity() }
         if let fixed {
@@ -68,8 +73,7 @@ struct FolderFileWindow {
         latency = shortest
         queueing?.base = shortest
         if uploading { queueing?.slowPublication = nil }
-        let distant = shortest >= .milliseconds(100)
-        if steady { files = distant ? Self.distantFiles : 64 }
+        if steady, !restoring { files = shortest >= .milliseconds(100) ? Self.distantFiles : 64 }
         // Extra slots require a whole cohort of small, fresh files. At most
         // 800 KiB GET or 100 KiB PUT, with no increase to the ordinary 1 MiB.
         smallLimit = direction == .upload ? 1024 : 8192
@@ -518,9 +522,10 @@ actor FolderTransferWorker {
         let sampling = service is FolderSFTPService ? nil : Self.sampling
         draining = sampling?.draining
         if let sampling {
-            admission = FolderFileWindow(activity: .init(), clock: sampling.clock, capacity: sampling.capacity)
+            admission = FolderFileWindow(restoring: job.prepared, activity: .init(), clock: sampling.clock,
+                                         capacity: sampling.capacity)
         } else {
-            admission = FolderFileWindow()
+            admission = FolderFileWindow(restoring: job.prepared)
         }
         #if REMOTEFILES_SFTP_BENCHMARK
         if let window = Self.window {
@@ -1529,7 +1534,8 @@ extension FolderTransferWorker {
                     if job.direction == .download { admission.holdRefills(timing?.downloadCheckFailed == true) }
                     // Allow the normal file policy on fast service. A slow
                     // observation bounds simultaneous six-request OPENs to
-                    // about 20 s of work before their 60 s byte-idle limit.
+                    // about 20 s of work before their 60 s byte-idle limit. Past the
+                    // ordinary window, the delay of the files themselves decides.
                     let width = measuredDownloadWidth ?? (qualifying ? 1 : .max)
                     if refused.isEmpty, openingWalks.isEmpty || active.count < FolderFileWindow.distantFiles,
                        width >= FolderFileWindow.ordinary || active.count < width,
