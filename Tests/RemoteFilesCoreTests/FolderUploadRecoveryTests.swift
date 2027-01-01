@@ -43,6 +43,68 @@ final class FolderUploadRecoveryTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: deep.part(changed)), Data([1, 9]))
     }
 
+    func testReopenedWorkerReviewsAndRetriesLongPrivatePathsWithoutTheSelection() async throws {
+        let first = String(repeating: "A", count: 200)
+        let second = first + "/" + String(repeating: "B", count: 200)
+        let third = second + "/" + String(repeating: "C", count: 200)
+        let folders = [first, second, third]
+        let shallow = try await fixture(folders: folders)
+        let bytes = Data([4, 3, 2, 1])
+        let published = try shallow.member(third + "/Published", bytes)
+        let writing = try shallow.member(third + "/Writing", bytes, state: .writing)
+        try bytes.write(to: shallow.final(published))
+        let original = try identity(shallow.final(published))
+        try Data([4, 3]).write(to: shallow.part(writing))
+
+        let members = [published, writing]
+        let directories = try ([""] + folders).map { path in
+            FolderMember(id: try XCTUnwrap(shallow.directories[Data(path.utf8)]), path: path,
+                         kind: .directory, state: .complete)
+        }
+        var job = shallow.service.job
+        job.files = members.count
+        job.unacknowledged = members.count
+        job.discoveryComplete = true
+        job.totalBytes = UInt64(bytes.count * members.count)
+        job.reservation = job.totalBytes
+        var capture = FolderUploadCapture.Builder()
+        for row in directories + members { capture.append(row) }
+        job.uploadCapture = capture.finish(for: job, bytes: job.totalBytes, skipped: 0)
+        let ledger = try FolderLedger(directory: shallow.locations.ledger, create: true)
+        try ledger.apply(inserting: directories + members)
+        try ledger.close()
+        let review = FolderUploadReview(jobID: job.id, entries: try members.map { member in
+            FolderUploadReview.Entry(id: member.id, path: member.path, size: try XCTUnwrap(member.size),
+                                     modifiedAt: member.modifiedAt, canAcceptFinal: member.state == .publishing)
+        })
+
+        // Keep the journal itself short. Only the staged descendants cross the limit.
+        let deep = try lengthenPrivateRoot(of: shallow, minimumBytes: 380)
+        defer { XCTAssertEqual(rename(deep.locations.directory.path, shallow.locations.directory.path), 0) }
+        for member in members {
+            XCTAssertGreaterThanOrEqual(deep.locations.file(member).path.utf8.count, Int(PATH_MAX))
+            XCTAssertLessThan(deep.final(member).path.utf8.count, Int(PATH_MAX))
+        }
+        let worker = FolderTransferWorker(job: job, locations: deep.locations, service: FolderSFTPService(job, deep.hosts),
+                                          budget: job.totalBytes, available: { _ in nil }, update: { _, _ in })
+        let outcome = await worker.run(source: nil, review: review)
+        XCTAssertFalse(outcome.journalFailed)
+        XCTAssertEqual(outcome.job.state, .completed, outcome.job.message ?? "")
+        XCTAssertEqual(outcome.job.awaitingConfirmation, 0)
+        XCTAssertEqual(outcome.job.acceptedMatches, 1)
+        XCTAssertEqual(outcome.job.completedFiles, 2)
+        XCTAssertEqual(outcome.job.bytes, job.totalBytes)
+        XCTAssertEqual(try identity(deep.final(published)), original)
+        let saved = try FolderLedger(directory: deep.locations.ledger, restoring: outcome.job)
+        defer { try? saved.close() }
+        XCTAssertEqual(try saved.member(path: published.path)?.state, .confirmed)
+        XCTAssertEqual(try saved.member(path: writing.path)?.state, .complete)
+        for member in members {
+            XCTAssertEqual(try Data(contentsOf: deep.final(member)), bytes)
+            assertAbsent(deep.part(member))
+        }
+    }
+
     private func lengthenPrivateRoot(of fixture: Fixture, minimumBytes: Int = 650) throws -> Fixture {
         var root = fixture.locations.directory.deletingLastPathComponent()
         while root.path.utf8.count < minimumBytes {
