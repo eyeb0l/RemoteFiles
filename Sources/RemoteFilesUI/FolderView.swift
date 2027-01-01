@@ -649,7 +649,74 @@ struct FolderView: View {
             toggleHidden: { showHidden.toggle() }, showsHidden: showHidden,
             enclosingFolder: path == "/" || parent == path ? nil : { model.showFolder(profile.id, path: parent) },
             moveSelection: hasKeyboardRows ? { moveKeyboardSelection($0) } : nil,
-            openSelection: keyboardSelectionIsListed ? { openKeyboardSelection() } : nil)
+            openSelection: keyboardSelectionIsListed ? { openKeyboardSelection() } : nil,
+            cancelSelection: selecting && !rowsAreHeld ? { stopSelecting() } : nil,
+            fileCommands: fileCommands, performFileCommand: performFileCommand)
+    }
+
+    /// Marks take precedence over the arrow cursor. Never silently substitute a different row
+    /// for a mark hidden by the filter, or a folder for an ambiguous multi-selection.
+    private var focusedEntry: RemoteEntry? {
+        guard keyboardSelectionIsListed else { return nil }
+        return searchingSubfolders ? search.rows[cursor.offset].row.entry : visible[cursor.offset].entry
+    }
+    private var fileCommands: Set<FolderFileCommand> {
+        guard isFrontmost, !model.editorCovers, !searchFocused, !rowsAreHeld, !newFolder, !newFile,
+              renaming == nil, uploadConflict == nil, !choosingUploads, !choosingPhotos, choosingFolder == nil,
+              !showingSearchIndex, !showingConnectionDetails, !editingTypes, model.files.failure == nil,
+              model.errorMessage == nil, model.isForeground, !model.isDisconnecting,
+              model.profile(profile.id) == profile, model.isConnected(profile.id), listing != nil,
+              displayedListingGeneration == model.listingGeneration(profile.id),
+              !model.foldersAwaitingListing.contains(profile.id) else { return [] }
+
+        var result: Set<FolderFileCommand> = []
+        if model.supportsTransfers { result.insert(.transfers) }
+        if canManage, model.fileManager is any RemoteFolderCreating { result.insert(.newFolder) }
+        if model.canTransfer { result.insert(.upload) }
+        guard applied == wanted, !selecting || ready else { return result }
+        let focus = focusedEntry
+        let count = marked.count
+        if count <= 1 && marked.hidden == 0 { result.insert(.copyPath) }
+        if canManage, !searchingSubfolders {
+            if !visible.isEmpty { result.insert(.selectAll) }
+            if count == 1 && marked.hidden == 0 || (count == 0 && focus != nil) { result.insert(.rename) }
+            if (count > 0 || focus != nil) && model.files.deletion == nil { result.insert(.delete) }
+        }
+        // Reading downloadSlots here would redraw the folder on every progress update.
+        // The queue checks capacity at submission and SelectionReview filters marked files off-main.
+        let canDownload = count > 0 ? canManage && model.files.deletion == nil
+            : focus.map(DownloadManager.acceptsSelection) == true
+        if model.downloads != nil, canDownload { result.insert(.download) }
+        return result
+    }
+
+    /// Resolve the target at invocation. Moving between two files can leave exactly the same
+    /// commands enabled, so SwiftUI may still be holding a closure published for the first.
+    private func performFileCommand(_ command: FolderFileCommand) {
+        guard fileCommands.contains(command), let listing else { return }
+        func singleEntry() -> RemoteEntry? {
+            if marked.count == 0 { return focusedEntry }
+            return visible.first { marked.contains($0.pathKey) }?.entry
+        }
+        switch command {
+        case .selectAll:
+            // Replace any marks from an earlier filter, then use the toolbar's off-main work.
+            startSelecting()
+            markAll(true)
+        case .newFolder: newFolder = true
+        case .upload: choosingUploads = true
+        case .transfers: model.sheet = .transfers
+        case .download:
+            if marked.count > 0 { prepareSelection(.download) }
+            else if let entry = focusedEntry { model.enqueueDownload(profile: profile, entry: entry) }
+        case .rename: renaming = singleEntry()
+        case .delete:
+            if marked.count > 0 { prepareSelection(.delete) }
+            else if let entry = focusedEntry { askToDelete([entry]) }
+        case .copyPath:
+            UIPasteboard.general.string = singleEntry()?.path ?? listing.path
+            model.files.say("Path copied")
+        }
     }
     /// The path's ancestors, nearest first, from the folder's title.
     @ViewBuilder private var ancestorsMenu: some View {
