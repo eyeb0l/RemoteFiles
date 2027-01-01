@@ -126,6 +126,7 @@ struct FolderFileWindow {
     private var awaitingPayload = 0
     private var mostOpen = 0
     private var peakDuringDrain: Int?
+    var draining: Bool { peakDuringDrain != nil }
 
     /// Call once the file is admitted. The delay of a READ leaves out the time its OPEN took.
     mutating func started(_ id: UUID, at instant: ContinuousClock.Instant? = nil) {
@@ -479,8 +480,14 @@ actor FolderTransferWorker {
     }
     private var discoveryStarted = false
     private var discoveryFinished = false
+    private var walks = FolderWalkWindow()
     private var openingWalks = Set<UUID>()
-    private var walkDrain: CheckedContinuation<Void, Never>?
+    private let walkEvents = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+    private var foldersWaiting = true
+    /// Folders to ask for once more when every handle has closed.
+    private var refusedFolders: [FolderMember] = []
+    private var filesListed = 0
+    private var filesTaken = 0
     private var lastUpdate: ContinuousClock.Instant?
     private var stagedSkips = 0
     private var skippedByPass: [UUID: Int] = [:]
@@ -968,6 +975,128 @@ struct FolderUploadDirectoryWindow {
     }
 }
 
+/// Folders a download lists at once: eight, and up to 32 while the server
+/// answers promptly and no file is waiting. Their READDIRs and type lookups in
+/// flight never exceed the 64 that eight walks always had. Each walk opens with
+/// three smaller requests, so 32 that open together briefly have 96.
+///
+/// More folders also find files sooner, and together they can use up a server's
+/// handles. This also counts the handles of files, to recover from that.
+struct FolderWalkWindow {
+    static let ordinary = 8
+    static let maximum = 32
+    private static let requests = ordinary * SFTPRemoteFileService.walkReadWindow
+    private static let extraReads = requests / maximum
+    /// The requests each walk may have in flight.
+    private var walks: [UUID: Int] = [:]
+    private var earned = 0
+    private var base: Duration?
+    private var draining = false
+    /// Folders have opened that whole waves of eight would have held back.
+    private var widened = false
+    /// Folders and files known to have a handle, and the most that had one at once.
+    private var open = Set<UUID>()
+    private var mostOpen = 0
+    /// Refused a handle. Nothing opens until every handle has closed.
+    private var refused = Set<UUID>()
+    /// Asked for again since then, with no answer yet.
+    private var retried = Set<UUID>()
+    private var tried = 0
+    private var helped = false
+    /// The most handles to use, once keeping to it has let a refused one open.
+    private var limit: Int?
+
+    var count: Int { walks.count }
+    /// Handles beyond the eight that always stood beside the file window.
+    var extra: Int { max(0, count - Self.ordinary) }
+    var recovering: Bool { !refused.isEmpty }
+    /// A handle can close shortly before its folder or file finishes here, so
+    /// `tried` may be a little too high. Half of it leaves room for every retry.
+    private var handles: Int? { retried.isEmpty ? limit : max(2, tried / 2) }
+    /// Eight, or fewer if a file would have no handle beside them.
+    private var folders: Int { min(Self.ordinary, max(1, (handles ?? .max) - 1)) }
+
+    /// The most files that may be open, with room for folders while any are left to list.
+    func files(listing: Bool) -> Int {
+        if recovering { return 0 }
+        guard let handles else { return .max }
+        return max(1, listing ? handles - folders : handles)
+    }
+
+    /// How many more may open, given the handles that no file needs, and the
+    /// requests each of them may have in flight.
+    func free(idle: Int, limit: Int) -> (walks: Int, reads: Int) {
+        let most = min(limit, handles != nil ? folders : Self.ordinary + min(earned, max(0, idle)))
+        let reads = most > Self.ordinary ? Self.extraReads : SFTPRemoteFileService.walkReadWindow
+        let free = min(most - count, (Self.requests - walks.values.reduce(0, +)) / reads)
+        return (draining || recovering ? 0 : max(0, free), reads)
+    }
+
+    mutating func start(_ ids: [UUID], reads: Int) {
+        if !walks.isEmpty || ids.count > Self.ordinary { widened = true }
+        for id in ids { walks[id] = reads }
+    }
+
+    /// The first answer from a folder or a file shows that it has a handle.
+    mutating func opened(_ id: UUID) {
+        open.insert(id)
+        mostOpen = max(mostOpen, open.count)
+        if retried.contains(id) { helped = true }
+        settle(id)
+    }
+
+    /// `files` counts those still active beside this folder or file.
+    mutating func finish(_ id: UUID, files: Int) {
+        walks[id] = nil
+        open.remove(id)
+        settle(id)
+        guard walks.isEmpty else { return }
+        draining = false
+        guard recovering, files == 0 else { return }
+        retried.formUnion(refused)
+        refused.removeAll()
+        // A refusal within the limit means that the server allows fewer now.
+        tried = limit.map { $0 - max(1, $0 / 8) } ?? mostOpen
+    }
+
+    /// If every retry was refused too, with handles to spare, then the handles
+    /// were not why. Go on as before.
+    private mutating func settle(_ id: UUID) {
+        guard retried.remove(id) != nil, retried.isEmpty else { return }
+        if helped { limit = tried }
+        helped = false
+    }
+
+    /// A failed listing retires its channel once the others there finish. Wait
+    /// for them, so that only one such channel is open beside its replacement.
+    mutating func failed() { draining = true }
+
+    /// Whether to ask once more for a folder or file that was refused a handle.
+    /// Extra walks, or the files they found, may have used up the server's.
+    /// Many files can also leave none for a whole wave of eight folders. Then
+    /// only the folders need this, as `FolderFileWindow` retries files itself.
+    mutating func refuse(_ id: UUID) -> Bool {
+        guard widened || walks[id] != nil, !retried.contains(id) else { return false }
+        refused.insert(id)
+        return true
+    }
+
+    /// Each walk's first request waits behind whatever the server still has to
+    /// answer. As with files, allow that queue half a round trip, or 40 ms.
+    mutating func answered(_ delays: [Duration], trip: Duration) {
+        for delay in delays {
+            let shortest = min(base ?? trip, delay)
+            base = shortest
+            if delay > shortest + min(.milliseconds(40), shortest / 2) {
+                earned /= 2
+            } else if count > Self.ordinary / 2 {
+                // A walk or two at a time says nothing about eight.
+                earned = min(Self.maximum - Self.ordinary, earned + 1)
+            }
+        }
+    }
+}
+
 extension FolderTransferWorker {
     /// Only the names shown in this review are eligible. A changed journal,
     /// missing marker or partial set of results leaves the uncertainty intact.
@@ -1279,6 +1408,60 @@ extension FolderTransferWorker {
             discoveryFinished = true
             events.continuation.yield()
         }
+        // The first fatal error cancels the job, and with it every other walk.
+        await withDiscardingTaskGroup { group in
+            var signals = walkEvents.stream.makeAsyncIterator()
+            var cursor: Int64 = 0
+            do {
+                while true {
+                    try Task.checkCancellation()
+                    if let fatal { throw fatal }
+                    let (limit, reads) = freeWalks()
+                    var ready: [FolderMember] = []
+                    if limit > 0, !refusedFolders.isEmpty {
+                        ready = Array(refusedFolders.prefix(limit))
+                        refusedFolders.removeFirst(ready.count)
+                    } else if limit > 0, foldersWaiting {
+                        let page = try database.page(kind: .directory, after: cursor, limit: limit)
+                        if let last = page.last {
+                            cursor = last.sequence
+                            ready = try prepareFolders(page.map(\.member))
+                            if ready.isEmpty { continue }
+                        } else { foldersWaiting = false }
+                    }
+                    if ready.isEmpty {
+                        // Rows are only ever added after the cursor, and only
+                        // by a walk that is still running.
+                        if !foldersWaiting, refusedFolders.isEmpty, walks.count == 0 { return }
+                        if await signals.next() == nil { throw CancellationError() }
+                        continue
+                    }
+                    walks.start(ready.map(\.id), reads: reads)
+                    // A server may share one handle limit across both channels.
+                    // Protect the next OPENDIRs with the original window until
+                    // every walk returns a page or finishes.
+                    if admission.adaptive || admission.expanded {
+                        openingWalks.formUnion(ready.map(\.id))
+                        while active.count + walks.extra > FolderFileWindow.distantFiles {
+                            draining?(.directories)
+                            if await signals.next() == nil { throw CancellationError() }
+                            try Task.checkCancellation()
+                            if let fatal { throw fatal }
+                        }
+                    }
+                    for member in ready {
+                        group.addTask { [self] in await listDirectory(member, reads: reads) }
+                    }
+                }
+            } catch {
+                admission.stopExpanding()
+                fatal = fatal ?? error
+                group.cancelAll()
+            }
+        }
+    }
+
+    private func prepareFolders(_ members: [FolderMember]) throws -> [FolderMember] {
         func recordFailure(_ error: Error, for member: FolderMember) throws {
             if Self.stopsJob(error) { throw error }
             var failed = member
@@ -1286,77 +1469,70 @@ extension FolderTransferWorker {
             failed.problem = note(error, for: member)
             try database.apply(replacing: [failed])
         }
-        do {
-            var cursor: Int64 = 0
-            while true {
-                try Task.checkCancellation()
-                // Even an empty walk needs two REALPATHs, OPENDIR, eight
-                // READDIRs and CLOSE, or four three-request check slots.
-                let walks = min(8, max(1, (measuredDownloadWidth ?? 32) / 4))
-                let page = try database.page(kind: .directory, after: cursor, limit: walks)
-                guard let last = page.last else { return }
-                cursor = last.sequence
-                var staged: [FolderMember] = []
-                for row in page {
-                    var member = row.member
-                    do {
-                        member.versionSize = try locations.stageDirectory(member)
-                        member.state = .started
-                        member.problem = nil
-                        staged.append(member)
-                    } catch { try recordFailure(error, for: member) }
-                }
-                // One durable batch for up to eight identities. Any interrupted prefix of the
-                // following renames is now recoverable, even before the first listing callback.
-                try database.apply(replacing: staged)
-                var ready: [FolderMember] = []
-                for member in staged {
-                    try Task.checkCancellation()
-                    do {
-                        try locations.publishDirectory(member, parent: parent(of: member, in: database))
-                        ready.append(member)
-                    } catch { try recordFailure(error, for: member) }
-                }
-                // A server may share one handle limit across both channels.
-                // Protect the next OPENDIRs with the original window until
-                // every walk returns a page or finishes. No walk is replayed.
-                if !ready.isEmpty, admission.adaptive || admission.expanded {
-                    openingWalks = Set(ready.map(\.id))
-                    if active.count > FolderFileWindow.distantFiles {
-                        draining?(.directories)
-                        await withCheckedContinuation { walkDrain = $0 }
-                        try Task.checkCancellation()
-                        if let fatal { throw fatal }
-                    }
-                }
-                try await withThrowingTaskGroup(of: Void.self) { group in
-                    for member in ready {
-                        group.addTask { [self] in try await listDirectory(member) }
-                    }
-                    // Observe the first error while other walks are still
-                    // running. waitForAll would defer it until all replies arrive.
-                    while let _ = try await group.next() {}
-                }
-            }
-        } catch {
-            admission.stopExpanding()
-            fatal = fatal ?? error
+        var staged: [FolderMember] = []
+        for var member in members {
+            do {
+                member.versionSize = try locations.stageDirectory(member)
+                member.state = .started
+                member.problem = nil
+                staged.append(member)
+            } catch { try recordFailure(error, for: member) }
         }
+        // One durable batch for all of these identities. Any interrupted prefix of the
+        // following renames is now recoverable, even before the first listing callback.
+        try database.apply(replacing: staged)
+        var ready: [FolderMember] = []
+        for member in staged {
+            try Task.checkCancellation()
+            do {
+                try locations.publishDirectory(member, parent: parent(of: member, in: database))
+                ready.append(member)
+            } catch { try recordFailure(error, for: member) }
+        }
+        return ready
+    }
+
+    private var walkTiming: FolderTransferTiming? { (service as? any FolderTransferTimingReporting)?.folderTiming }
+    private var walkTrip: Duration? { walkTiming?.sample.map { min($0.lookup, $0.followUp) } }
+
+    /// Files come first. Extra walks take only handles that no listed file
+    /// needs, so a job never holds more than its file window and the usual eight.
+    private func freeWalks() -> (walks: Int, reads: Int) {
+        let waiting = filesListed - filesTaken
+        let distant = admission.adaptive && (walkTrip ?? .zero) >= .milliseconds(10)
+        // List whole waves while files wait, so that they refill in between.
+        // Nearby, commits take longest and whole waves need the fewest.
+        if walks.count > 0, !distant || waiting > 0 { return (0, 0) }
+        // An extra walk is too narrow to look up the type of every name.
+        let most = distant && walkTiming?.omitsTypes != true ? FolderWalkWindow.maximum : FolderWalkWindow.ordinary
+        // Even an empty walk needs two REALPATHs, OPENDIR, eight
+        // READDIRs and CLOSE, or four three-request check slots.
+        let slots = measuredDownloadWidth.map { max(1, $0 / 4) } ?? .max
+        return walks.free(idle: admission.files - active.count - waiting, limit: min(slots, most))
+    }
+
+    /// Both files and folders may be waiting for this handle.
+    private func closed(_ id: UUID) {
+        walks.finish(id, files: active.count)
+        walkEvents.continuation.yield()
+        events.continuation.yield()
     }
 
     private func walkOpened(_ id: UUID) {
         if openingWalks.remove(id) != nil, openingWalks.isEmpty { events.continuation.yield() }
     }
 
-    private func listDirectory(_ member: FolderMember) async throws {
+    private func listDirectory(_ member: FolderMember, reads: Int) async {
         let pass = UUID()
         defer {
             skippedByPass.removeValue(forKey: pass)
             walkOpened(member.id)
+            if let walkTiming, let walkTrip { walks.answered(walkTiming.takeLookups(), trip: walkTrip) }
+            closed(member.id)
         }
         do {
             try Task.checkCancellation()
-            try await service.list(absolute(member)) { [self] entries in
+            try await service.list(absolute(member), reads: reads) { [self] entries in
                 try await accept(entries, in: member, pass: pass)
             }
             try Task.checkCancellation()
@@ -1365,19 +1541,24 @@ extension FolderTransferWorker {
             try database.discover([], in: complete, pass: pass, finishing: true)
             try await report()
         } catch {
+            walks.failed()
             if Self.stopsJob(error) {
                 admission.stopExpanding()
                 // Wake admission before the group waits for unfinished walks
                 // to unwind. Preserve the original failure across cancellation.
                 fatal = fatal ?? error
                 distrustPartials(in: member, after: error)
-                events.continuation.yield()
-                throw error
+                return
+            }
+            let refusal = error as? SFTPRemoteFileService.ReadOpenRefusal
+            if refusal != nil, walks.refuse(member.id) {
+                refusedFolders.append(member)
+                return
             }
             var failed = member
             failed.state = .failed
-            failed.problem = note(error, for: member)
-            try database.apply(replacing: [failed])
+            failed.problem = note(refusal?.reported ?? error, for: member)
+            do { try database.apply(replacing: [failed]) } catch { fatal = fatal ?? error }
         }
     }
 
@@ -1449,7 +1630,11 @@ extension FolderTransferWorker {
         let totals = try database.totals()
         guard totals.listedBytes <= budget else { throw FolderTransferFailure.space }
         admission.discovered(files: totals.files - finishedBefore)
+        filesListed = totals.files
+        if children.contains(where: { $0.kind == .directory }) { foldersWaiting = true }
+        walks.opened(parent.id)
         walkOpened(parent.id)
+        walkEvents.continuation.yield()
         events.continuation.yield()
     }
 }
@@ -1508,10 +1693,10 @@ extension FolderTransferWorker {
                     try Task.checkCancellation()
                     if let fatal { throw fatal }
                     if !refused.isEmpty {
-                        if active.isEmpty {
+                        if active.isEmpty, !walks.recovering {
                             ready = ArraySlice(refused + ready)
                             refused.removeAll()
-                            admission.drained()
+                            if admission.draining { admission.drained() }
                         }
                     } else if ready.isEmpty {
                         let page = try database.page(kind: .file, after: cursor, limit: 128)
@@ -1523,6 +1708,7 @@ extension FolderTransferWorker {
                         if let last = page.last {
                             cursor = last.sequence
                             ready = try await stage(page, signals: &signals)[...]
+                            filesTaken += page.count - ready.count
                             // A space recheck can consume the last wake-up
                             // from a group that now has a refused OPEN to retry.
                             if ready.isEmpty || !refused.isEmpty { continue }
@@ -1559,11 +1745,15 @@ extension FolderTransferWorker {
                     // about 20 s of work before their 60 s byte-idle limit. A retry
                     // starts no wider than thirty-two, and its own files time the rest.
                     let width = measuredDownloadWidth ?? (qualifying ? 1 : .max)
-                    if refused.isEmpty, openingWalks.isEmpty || active.count < FolderFileWindow.distantFiles,
+                    let handles = active.count + walks.extra
+                    if refused.isEmpty, openingWalks.isEmpty || handles < FolderFileWindow.distantFiles,
+                       walks.extra == 0 || handles < admission.files,
+                       active.count < walks.files(listing: !discoveryFinished),
                        width > FolderFileWindow.ordinary || (restored && width == FolderFileWindow.ordinary) || active.count < width,
                        let next = ready.first,
                        admission.admit(size: next.credit, resume: next.continues, active: active.count, reserved: credit) {
                         ready.removeFirst()
+                        filesTaken += 1
                         active[next.member.id] = 0
                         admission.started(next.member.id)
                         if qualifying { first = next }
@@ -1871,11 +2061,7 @@ extension FolderTransferWorker {
             admission.finish(id, size: file.credit, resume: file.continues)
             inFlight -= active.removeValue(forKey: id) ?? 0
             credit -= file.credit
-            if let waiting = walkDrain, active.count <= FolderFileWindow.distantFiles {
-                walkDrain = nil
-                waiting.resume()
-            }
-            events.continuation.yield()
+            closed(id)
         }
         do {
             try Task.checkCancellation()
@@ -1948,7 +2134,8 @@ extension FolderTransferWorker {
                 openRefused = attempt?.refusedOpen == true && uploadPhases[id] == .failed && !Self.stopsJob(error) &&
                     fatal == nil && (!alone || !refused.isEmpty)
             }
-            if openRefused, active[id] == 0, !Task.isCancelled, admission.deferOpen(id, retried: file.retriedOpen) {
+            if openRefused, active[id] == 0,
+               downloading && walks.refuse(id) || !Task.isCancelled && admission.deferOpen(id, retried: file.retriedOpen) {
                 // Only a refused OPEN can be retried here, after every issued
                 // handle has drained. A second refusal is a normal file error.
                 // An upload starts again from its absence checks and a new intent.
@@ -1958,6 +2145,7 @@ extension FolderTransferWorker {
                 retry.retriedOpen = true
                 refused.append(retry)
                 if !downloading { retryingPublication.insert(id) }
+                filesTaken -= 1
                 draining?(.refused(refused.count))
                 return
             }
@@ -2036,6 +2224,7 @@ extension FolderTransferWorker {
 
     private func receive(_ sample: DownloadProgress, for id: UUID, limit: UInt64) async {
         guard let previous = active[id] else { return }
+        if previous == 0 { walks.opened(id) }
         if previous == 0 || sample.isComplete { admission.observe(sample, id: id, size: limit) }
         guard sample.receivedBytes <= limit, sample.receivedBytes >= previous else { return }
         active[id] = sample.receivedBytes

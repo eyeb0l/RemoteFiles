@@ -283,6 +283,8 @@ public final class SFTPClient: Sendable {
                     if !fresh.isEmpty { try await append(.init(requestId: name.requestId, components: fresh)) }
                 case .status(let status) where status.errorCode == .eof && closing == nil:
                     closing = self.sendRequestFuture(.closeFile(.init(requestId: self.allocateRequestId(), handle: handle.handle)))
+                    // A server may list no "." or "..". Say that the folder has opened before waiting for CLOSE.
+                    if entryCount == 0 { try await onBatch?([]) }
                 case .status(let status) where status.errorCode == .eof:
                     break
                 default:

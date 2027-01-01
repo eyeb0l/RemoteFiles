@@ -516,10 +516,10 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
     /// handle's CLOSE, seals a pass. The walk channel never silently repeats a partially delivered pass.
     /// The consumer must cooperate with cancellation. It owns the skip policy and cross-page deduplication.
     func enumerateForTransfer(profile: ConnectionProfile, path: String, canonicalRoot: String,
-                              rootTiming: FolderTransferTiming? = nil,
+                              reads: Int = SFTPRemoteFileService.walkReadWindow, timing: FolderTransferTiming? = nil,
                               receive: @escaping @Sendable ([RemoteEntry]) async throws -> Void) async throws {
         _ = try await readTransferDirectory(profile: profile, path: path, canonicalRoot: canonicalRoot,
-                                             rootTiming: rootTiming, consumer: .journal(receive))
+                                             reads: reads, timing: timing, consumer: .journal(receive))
     }
 
     /// Each reviewed member contributes at most a final and a part, or one child directory.
@@ -529,20 +529,20 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
         guard names.count <= 2 * FolderSFTPService.maximumReviewMembers + 1,
               names.allSatisfy({ $0.count <= Self.directoryNameLimit }) else { throw FolderTransferFailure.invalid }
         let pages = try await readTransferDirectory(profile: profile, path: path, canonicalRoot: canonicalRoot,
-                                                    rootTiming: nil, consumer: .recovery(names))
+                                                    reads: Self.walkReadWindow, timing: nil, consumer: .recovery(names))
         let selected = await pages.selected
         try Task.checkCancellation()
         return selected
     }
 
     private func readTransferDirectory(profile: ConnectionProfile, path: String, canonicalRoot: String,
-                                       rootTiming: FolderTransferTiming?,
+                                       reads: Int, timing: FolderTransferTiming?,
                                        consumer: TransferDirectoryPages.Consumer) async throws -> TransferDirectoryPages {
         try Task.checkCancellation()
         guard OfflineFolderPin.validPath(canonicalRoot), OfflineFolderPin.validPath(path) else { throw RemoteFileError.invalidPath }
         guard RemoteResourcePath.contains(path, in: canonicalRoot) else { throw RemoteDocumentLinkError.outsideConnection }
         let session = try await session(for: profile)
-        let pages = TransferDirectoryPages(path: path, consumer: consumer)
+        let pages = TransferDirectoryPages(path: path, reads: reads, timing: timing, consumer: consumer)
         do {
             try await performRead(session: session, role: .walk) { sftp, _, progress in
                 // As in snapshot, pipeline REALPATH with OPENDIR. Check both paths before the first
@@ -550,7 +550,7 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
                 let paths = path.utf8.elementsEqual(canonicalRoot.utf8) ? [path] : [canonicalRoot, path]
                 // Exclude login and channel setup. A delayed first page alone cannot tell
                 // the worker that a short request also incurs a long round trip.
-                let sent = rootTiming.map { _ in ContinuousClock.now }
+                let sent = timing.map { _ in ContinuousClock.now }, timed = LockedFlag()
                 let requests = paths.map { sftp.sendRealPath(atPath: $0) }
                 let checked = EventLoopFuture.whenAllComplete(requests, on: requests[0].eventLoop).flatMapThrowing { results -> ContinuousClock.Instant? in
                     for (expected, result) in zip(paths, results) {
@@ -560,17 +560,24 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
                 }
                 let listed: Result<Void, Error>
                 do {
-                    _ = try await sftp.listDirectory(atPath: path, resolvingPath: false, concurrentReads: Self.walkReadWindow,
+                    _ = try await sftp.listDirectory(atPath: path, resolvingPath: false, concurrentReads: reads,
                                                      maximumEntries: Self.directoryEntryLimit,
                                                      maximumMetadataBytes: Self.walkMetadataLimit, onBatch: { components in
                         progress.record()
-                        if let reply = try await checked.get(), let sent {
-                            rootTiming?.record(lookup: sent.duration(to: reply), followUp: reply.duration(to: .now))
+                        if let reply = try await checked.get(), let sent, !timed.isSet {
+                            timed.set()
+                            let lookup = sent.duration(to: reply)
+                            if paths.count == 1 { timing?.record(lookup: lookup, followUp: reply.duration(to: .now)) }
+                            else { timing?.record(lookup: lookup) }
                         }
                         try await pages.accept(components, on: sftp, progress: progress)
                     })
                     listed = .success(())
-                } catch { listed = .failure(error) }
+                } catch {
+                    // Only a folder download can tell whether its own listings used up the handles.
+                    let refusal = timing == nil || timed.isSet ? nil : ReadOpenRefusal(error)
+                    listed = .failure(refusal ?? error)
+                }
                 _ = try await checked.get()
                 try listed.get()
             }
@@ -964,6 +971,7 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
 
     /// SFTP v3 has no distinct "out of handles" status. Preserve only a generic refusal of the
     /// read-only OPEN itself so the managed queue can back off after trying a wider window.
+    /// A folder download gets the same for a listing refused before its first page.
     /// Never infer this from the mapped message, which several quite different errors share.
     struct ReadOpenRefusal: Error {
         let reported: Error
@@ -4373,14 +4381,19 @@ private actor TransferDirectoryPages {
     /// Keep a consumer's error out of the transport's error mapping and socket retirement logic.
     struct Rejection: Error { let cause: Error }
     private let prefix: String
+    private let reads: Int
+    private let timing: FolderTransferTiming?
     private var consumer: Consumer?
     private(set) var selected: [Data: RemoteEntry] = [:]
     private var retained = 0
+    private var delivered = false
     private var delivering = false
     private var stopWaiter: CheckedContinuation<Void, Never>?
 
-    init(path: String, consumer: Consumer) {
+    init(path: String, reads: Int, timing: FolderTransferTiming?, consumer: Consumer) {
         self.prefix = RemotePath.childPrefix(of: path)
+        self.reads = reads
+        self.timing = timing
         self.consumer = consumer
     }
 
@@ -4407,13 +4420,16 @@ private actor TransferDirectoryPages {
                 missingTypes.removeAll(keepingCapacity: true)
             }
         }
-        if !page.isEmpty { try await deliver(&page, missingTypes: missingTypes, on: sftp, progress: progress) }
+        // An empty first page still shows that the folder has opened. It has only "." and "..", or nothing.
+        if !page.isEmpty || !delivered { try await deliver(&page, missingTypes: missingTypes, on: sftp, progress: progress) }
     }
 
     private func deliver(_ page: inout [RemoteEntry], missingTypes: [Int], on sftp: SFTPClient, progress: DeadlineExtension) async throws {
         // LSTAT does not follow a final link. Use the channel already holding this listing and
         // drain every issued request, even if one fails or the caller leaves during the lookup.
-        let window = SFTPRemoteFileService.walkReadWindow
+        delivered = true
+        if !missingTypes.isEmpty { timing?.omitsTypes = true }
+        let window = max(1, reads)
         for start in stride(from: 0, to: missingTypes.count, by: window) {
             try Task.checkCancellation()
             let indices = missingTypes[start...].prefix(window)

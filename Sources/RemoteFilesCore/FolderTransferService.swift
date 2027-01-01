@@ -36,6 +36,8 @@ struct FolderDownloadAttempt: Sendable {
 protocol FolderTransferService: Sendable {
     func prepare(_ job: FolderTransfer) async throws
     func list(_ path: String, receive: @escaping @Sendable ([RemoteEntry]) async throws -> Void) async throws
+    /// `reads` is the most requests this listing may have in flight.
+    func list(_ path: String, reads: Int, receive: @escaping @Sendable ([RemoteEntry]) async throws -> Void) async throws
     func create(_ path: String) async throws
     func establish(_ path: String, id: UUID) async throws
     func confirm(_ path: String, id: UUID) async throws -> Bool
@@ -50,6 +52,12 @@ protocol FolderTransferService: Sendable {
     func reconcile(_ members: [FolderMember], in locations: FolderLocal,
                    directories: [Data: UUID]) async throws -> [UUID: FolderPublicationResult]
     func finish() async
+}
+
+extension FolderTransferService {
+    func list(_ path: String, reads: Int, receive: @escaping @Sendable ([RemoteEntry]) async throws -> Void) async throws {
+        try await list(path, receive: receive)
+    }
 }
 
 /// Only a transfer that observed the existing root requests can opt into a
@@ -82,13 +90,31 @@ struct FolderTransferTiming: Sendable {
         let followUp: Duration
     }
 
-    private let first = OSAllocatedUnfairLock<Sample?>(initialState: nil)
-    var sample: Sample? { first.withLock { $0 } }
+    private let state = OSAllocatedUnfairLock(initialState: (first: Sample?.none, lookups: [Duration](), omitsTypes: false))
+    var sample: Sample? { state.withLock { $0.first } }
+
+    /// The delay of any later folder's first request. It says nothing about
+    /// the root, so a restored job still has no sample.
+    func record(lookup: Duration) { state.withLock { $0.lookups.append(lookup) } }
 
     func record(lookup: Duration, followUp: Duration) {
-        first.withLock { value in
-            if value == nil { value = Sample(lookup: lookup, followUp: followUp) }
+        state.withLock { value in
+            if value.first == nil { value.first = Sample(lookup: lookup, followUp: followUp) }
+            value.lookups.append(lookup)
         }
+    }
+
+    func takeLookups() -> [Duration] {
+        state.withLock { value in
+            defer { value.lookups.removeAll(keepingCapacity: true) }
+            return value.lookups
+        }
+    }
+
+    /// The server's listings leave out file types, so each name costs a lookup.
+    var omitsTypes: Bool {
+        get { state.withLock { $0.omitsTypes } }
+        nonmutating set { state.withLock { $0.omitsTypes = newValue } }
     }
 }
 
@@ -161,9 +187,12 @@ struct FolderSFTPService: FolderMarkerRetirementReporting, FolderTransferTimingR
     }
 
     func list(_ path: String, receive: @escaping @Sendable ([RemoteEntry]) async throws -> Void) async throws {
+        try await list(path, reads: SFTPRemoteFileService.walkReadWindow, receive: receive)
+    }
+
+    func list(_ path: String, reads: Int, receive: @escaping @Sendable ([RemoteEntry]) async throws -> Void) async throws {
         try await host.enumerateForTransfer(profile: job.profile, path: path, canonicalRoot: job.remotePath,
-                                            rootTiming: path.utf8.elementsEqual(job.remotePath.utf8) ? folderTiming : nil,
-                                            receive: receive)
+                                            reads: reads, timing: folderTiming, receive: receive)
     }
 
     func create(_ path: String) async throws {
