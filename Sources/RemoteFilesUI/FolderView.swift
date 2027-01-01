@@ -167,6 +167,7 @@ struct FolderView: View {
     let profile: ConnectionProfile
     let requestedPath: String
     @State private var listing: FolderListing?
+    @State private var displayedListingGeneration: Int
     @State private var visible: [FolderRow]
     /// Changes with `visible`, so its list compares in constant time.
     @State private var visibleRevision = 0
@@ -206,6 +207,8 @@ struct FolderView: View {
     @State private var cursor = FolderCursor()
     private var keyboardSelection: RemotePathKey? { cursor.key }
     @State private var choosingUploads = false
+    @State private var choosingFolder: FolderTransferLocation?
+    @State private var folderChoice: FolderTransferChoice?
     @State private var choosingPhotos = false
     @State private var pickedPhotos: [PhotosPickerItem] = []
     /// Photos and videos being copied out of the library before they are queued.
@@ -236,6 +239,7 @@ struct FolderView: View {
         self.requestedPath = requestedPath
         let cached = model.cachedListing(profile.id, path: requestedPath)
         _listing = State(initialValue: cached)
+        _displayedListingGeneration = State(initialValue: model.listingGeneration(profile.id))
         _loading = State(initialValue: cached == nil)
         // Views are made often, so this stays constant time. Another sort follows away from the main actor.
         _visible = State(initialValue: cached?.defaultRows ?? [])
@@ -388,12 +392,21 @@ struct FolderView: View {
                                 .disabled(listing == nil || visible.isEmpty || searchingSubfolders)
                         }
                     }
-                    if model.supportsTransfers {
+                    if model.supportsTransfers || model.supportsFolderTransfers {
                         Section {
-                            Button("Upload Files…", systemImage: "arrow.up.doc") { choosingUploads = true }
-                                .disabled(listing == nil || !model.canTransfer)
-                            Button("Upload Photos…", systemImage: "photo.on.rectangle") { choosingPhotos = true }
-                                .disabled(listing == nil || !model.canTransfer || preparingPhotos)
+                            if model.supportsTransfers {
+                                Button("Upload Files…", systemImage: "arrow.up.doc") { choosingUploads = true }
+                                    .disabled(listing == nil || !model.canTransfer)
+                                Button("Upload Photos…", systemImage: "photo.on.rectangle") { choosingPhotos = true }
+                                    .disabled(listing == nil || !model.canTransfer || preparingPhotos)
+                            }
+                            if model.supportsFolderTransfers {
+                                Button("Upload Folder…", systemImage: "folder.badge.plus") { chooseFolder() }
+                                    .disabled(listing == nil || !model.isForeground)
+                                    .accessibilityIdentifier("upload-folder")
+                                Button("Folder Transfers", systemImage: "folder") { model.sheet = .folderTransfers }
+                                    .accessibilityIdentifier("folder-transfers")
+                            }
                             Button("Downloads", systemImage: "arrow.down.circle") { model.sheet = .downloads }
                         }
                     }
@@ -441,6 +454,7 @@ struct FolderView: View {
             if let (value, action) = reviewedAction { reviewedAction = nil; finishReview(value, action: action) }
         }) { value in
             SelectionReviewView(value: value, downloadSlots: model.downloadSlots, copySlots: model.copySlots,
+                                supportsFolderTransfers: model.supportsFolderTransfers,
                                 perform: { reviewedAction = (value, $0); review = nil }).coversKeyboardCommands()
         }
         .onChange(of: model.folderEditCount(profile.id, path: path)) { showMoved() }
@@ -465,6 +479,7 @@ struct FolderView: View {
         .sheet(isPresented: $choosingUploads) {
             UploadFilePicker { beginUpload($0) }.ignoresSafeArea().coversKeyboardCommands()
         }
+        .modifier(FolderTransferPrompts(model: model, directory: path, picking: $choosingFolder, choice: $folderChoice))
         // The system's own picker, which shows the library without the app being given access to it. Items
         // are asked for in their current format, so an original isn't converted on its way out.
         .photosPicker(isPresented: $choosingPhotos, selection: $pickedPhotos, matching: nil, preferredItemEncoding: .current)
@@ -540,7 +555,9 @@ struct FolderView: View {
             do { folder = try model.incomingUploadDirectory() }
             catch { model.errorMessage = "The dropped files weren’t uploaded. \(error.localizedDescription)"; return }
             UploadDrop.load(providers, into: folder) { files, skipped, unread in
-                if let message = UploadDrop.message(skipped: skipped, unread: unread) { model.errorMessage = message }
+                if let message = UploadDrop.message(skipped: skipped, unread: unread, supportsFolders: model.supportsFolderTransfers) {
+                    model.errorMessage = message
+                }
                 beginUpload(files, staging: [folder])
             }
         }
@@ -746,6 +763,7 @@ struct FolderView: View {
         .contentShape(.contextMenuPreview, RoundedRectangle(cornerRadius: 12))
         .contextMenu {
             if !marking {
+                folderDownloadAction(entry)
                 if let destination { OfflinePinActions(model: model, profile: profile, entry: destination, includeHidden: showHidden) }
                 if manageable { manageActions(for: entry) }
             }
@@ -759,6 +777,24 @@ struct FolderView: View {
         .listRowBackground(selected || isMarked ? Color.accentColor.opacity(isMarked ? 0.12 : 0.18) : nil)
         .accessibilityAddTraits(selected || isMarked ? .isSelected : [])
         .accessibilityAddTraits(workspaceNavigate != nil ? .isLink : [])
+        .accessibilityActions { if !marking { folderDownloadAction(entry) } }
+    }
+    @ViewBuilder private func folderDownloadAction(_ entry: RemoteEntry) -> some View {
+        if entry.isTransferFolder, model.supportsFolderTransfers {
+            Button("Download Folder…", systemImage: "arrow.down.circle") { chooseFolder(entry) }
+                .accessibilityIdentifier("download-folder")
+        }
+    }
+    private func chooseFolder(_ entry: RemoteEntry? = nil) {
+        guard let listing, model.supportsFolderTransfers else { return }
+        guard displayedListingGeneration == model.listingGeneration(profile.id) else {
+            model.errorMessage = "Refresh this folder and check the connection before transferring it."
+            return
+        }
+        if let problem = model.folderTransferProblem(for: profile) { model.errorMessage = problem; return }
+        let location = FolderTransferLocation(target: model.folderTransferTarget(profile), directory: listing.path)
+        if let entry { folderChoice = .init(location: location, source: .remote(entry)) }
+        else { choosingFolder = location }
     }
     private func finishCreation() {
         defer { afterCreation = nil }
@@ -862,6 +898,10 @@ struct FolderView: View {
         case .download:
             guard value.downloads.count <= model.downloadSlots else { model.errorMessage = "The download queue changed. Review your selection."; return }
             model.enqueueDownloads(profile: profile, entries: value.downloads); stopSelecting()
+        case .downloadFolder:
+            guard let folder = value.singleFolder else { return }
+            chooseFolder(folder)
+            if folderChoice != nil { stopSelecting() }
         case .copy: model.sheet = .copy(profile, value.copies)
         case .review: break
         }
@@ -1029,7 +1069,8 @@ struct FolderView: View {
             do { try await arrivalsGathered() } catch { return }
         }
         let changes = model.folderChangeCount(profile.id, path: path)
-        if listing == nil || lastSessionRevision != model.sessionRevision || lastRefreshID != refreshID {
+        if listing == nil || lastSessionRevision != model.sessionRevision || lastRefreshID != refreshID
+            || displayedListingGeneration != model.listingGeneration(profile.id) || model.foldersAwaitingListing.contains(profile.id) {
             await reload()
         } else if model.isForeground, changes != lastChangeCount || !model.isListingFresh(profile.id, path: requestedPath) {
             // An upload or copy that has just arrived shows without a spinner, as any quiet check does.
@@ -1051,7 +1092,9 @@ struct FolderView: View {
         } while rowsAreHeld || pullRefreshing || (seen != model.folderArrivalCount(profile.id, path: path) && ContinuousClock.now < limit)
     }
     /// Whether something chosen among the rows on screen is being asked about or acted on.
-    private var rowsAreHeld: Bool { preparingSelection || review != nil || reviewedAction != nil || deleteRequest != nil }
+    private var rowsAreHeld: Bool {
+        preparingSelection || review != nil || reviewedAction != nil || deleteRequest != nil || folderChoice != nil
+    }
     /// Checks a folder that's already on screen. Nothing shows unless its rows actually changed, and
     /// failing changes nothing; Refresh or the next connection reports what's wrong.
     private func revalidateQuietly(forArrivals: Bool) async {
@@ -1126,9 +1169,10 @@ struct FolderView: View {
             guard model.listingGeneration(profile.id) == generation else { loading = false; return }
             sortID = UUID() // Supersede a filter task based on the previous listing.
             sort.receiveListing(at: prepared.path)
+            displayedListingGeneration = generation
             listing = prepared; setVisible(rows, for: work)
             model.cache(prepared, id: profile.id, requestedPath: requestedPath)
-            model.markConnected(profile.id)
+            model.didListFolder(on: profile, generation: generation)
             await updateVisible() // For anything typed or chosen meanwhile.
         } catch {
             guard token == requestID, !model.isDisconnecting, model.sessionRevision == revision else { return }

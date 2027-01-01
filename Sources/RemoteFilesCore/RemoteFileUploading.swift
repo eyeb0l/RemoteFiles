@@ -60,6 +60,18 @@ public struct UploadRequest: Sendable {
     /// The source version an existing partial copy was written from, or nil to start again.
     public var resumeVersion: TransferSourceVersion?
     public var limit: UInt64
+    /// A small file may have grown since it was selected. A cooperating transport checks this
+    /// separate allowance before touching the destination, so it can safely run alone instead.
+    var overlapLimit: UInt64?
+    /// A refused OPEN may run alone once, matching the version and any bytes already read.
+    var retryingCopy: CopyOpenRefused.Source?
+    /// The queue's persisted lower bound, including zero for a fresh job. A managed retry
+    /// must leave a private name it cannot verify alone. Direct callers manage their own names.
+    var confirmedPartialBytes: UInt64?
+    /// An interrupted Replace keeps the same backup namespace across restarts.
+    var backupID: UUID?
+    /// Evidence owned by this attempt only. The queue never persists a live handle.
+    var managedHandle: UploadHandleState?
     public init(directory: String, name: String, conflict: UploadConflictPolicy, partialName: String,
                 resumeVersion: TransferSourceVersion? = nil, limit: UInt64) {
         self.directory = directory; self.name = name; self.conflict = conflict
@@ -104,6 +116,21 @@ public protocol RemoteFileUploading: Sendable {
     /// Removes a partial copy this app left in `directory`, and puts back under `name` a file that an
     /// unfinished Replace had moved aside. A copy that is already gone is not an error.
     func removePartialUpload(profile: ConnectionProfile, directory: String, partialName: String, restoring name: String?) async throws
+}
+
+/// Restoring an interrupted Replace requires no authority over the partial file.
+enum UploadCleanup: Sendable {
+    case removePartial
+    case restoreOnly
+    case verify(SavedUploadCheck)
+}
+
+/// Restoration can commit even if a subsequent partial check or unlink fails.
+typealias UploadRestored = @MainActor @Sendable () -> Void
+
+protocol ManagedUploadCleaning: RemoteFileUploading {
+    func cleanUpUpload(profile: ConnectionProfile, directory: String, partialName: String, backupID: UUID?,
+                       restoring name: String?, action: UploadCleanup, onRestored: UploadRestored?) async throws
 }
 
 /// Reads a file for sending somewhere else. The root and the file must still resolve to exactly these

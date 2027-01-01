@@ -57,7 +57,7 @@ public struct HostKeyDetails: Codable, Hashable, Sendable {
 }
 
 /// The host keys a connection authenticated its server, and its jump host if it has one, with.
-public struct ServerHostKeys: Hashable, Sendable {
+public struct ServerHostKeys: Codable, Hashable, Sendable {
     public let destination: HostKeyDetails
     public let jumpHost: HostKeyDetails?
     public init(destination: HostKeyDetails, jumpHost: HostKeyDetails? = nil) {

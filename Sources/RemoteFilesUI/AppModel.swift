@@ -35,15 +35,76 @@ private final class DownloadSceneRegistration {
         let manager = manager, transfers = transfers, id = id
         Task { @MainActor in
             manager.removeScene(id)
+            transfers?.removeScene(id)
             if !manager.isForeground, !BackgroundDownloadCoordinator.shared(for: manager).canContinueWithoutWindow() {
-                await manager.interrupt(reason: "The download window closed. Retry to continue.")
+                manager.interruptNow(reason: "The download window closed. Retry to continue.")
             }
             guard let transfers else { return }
-            transfers.removeScene(id)
             if !transfers.isForeground, !BackgroundDownloadCoordinator.shared(for: transfers).canContinueWithoutWindow() {
-                await transfers.interrupt(reason: "The window closed. Retry to continue.")
+                transfers.interruptNow(reason: "The window closed. Retry to continue.")
             }
         }
+    }
+}
+
+/// The decision belongs to the window that asked it. Keep what the buttons
+/// and message refer to, even if a sibling edits the library or the queue.
+struct ConnectionRemoval: Identifiable, Sendable {
+    let id = UUID()
+    fileprivate let window: UUID
+    fileprivate let demo: Bool
+    fileprivate let target: FolderTransferTarget
+    fileprivate let downloads: [UUID]
+    fileprivate let transfers: [UUID]
+    fileprivate let folders: [FolderTransfer]
+    var profile: ConnectionProfile { target.profile }
+    private var folderDownloads: Int { folders.filter { $0.direction == .download }.count }
+    var hasDownloads: Bool { !downloads.isEmpty || folderDownloads > 0 }
+    var hasFolderUploads: Bool { folders.contains { $0.direction == .upload } }
+    var requiresConfirmation: Bool { hasDownloads || hasFolderUploads }
+    var message: String {
+        let count = downloads.count, folders = folderDownloads
+        let explanation: String
+        if folders > 0 {
+            explanation = "Downloads for this connection include \(folders) \(folders == 1 ? "folder" : "folders") and \(count) individual \(count == 1 ? "file" : "files"). Keeping them lets you save completed copies to Files."
+        } else if count > 0 {
+            explanation = "\(count) \(count == 1 ? "file" : "files") downloaded from it \(count == 1 ? "is" : "are") on this device."
+        } else {
+            explanation = "This removes the saved connection, its reading history, search indexes and unsaved drafts."
+        }
+        if hasFolderUploads {
+            return explanation + " Deleting the connection removes staged folder uploads from this device. You can’t recover them afterwards. Uploaded files, partial files and hidden recovery markers stay on the server."
+        }
+        if folders > 0 { return explanation + " Uploads are removed from this device. Files on the server are unchanged." }
+        return count > 0 ? explanation : explanation + " Files on the server are unchanged."
+    }
+
+    fileprivate static let changed = "The connection or its transfers changed. Check them and choose Delete Connection again."
+
+    /// A fresh deletion choice covers copies made under previous display names.
+    /// Compare a value copy so the saved record, the question and Retry still
+    /// carry their exact original profiles.
+    static func includesTransfer(_ recorded: ConnectionProfile, for profile: ConnectionProfile) -> Bool {
+        var comparison = recorded
+        comparison.name = profile.name
+        return FolderTransferTarget.matches(profile, comparison)
+    }
+
+    fileprivate func matches(_ library: AppMetadata) -> Bool {
+        let profiles = library.connections.filter { $0.id == profile.id }
+        // A connection with a missing key can still be deleted. Replacing a
+        // key under the same ID while the question is open needs a new decision.
+        return profiles.count == 1 && FolderTransferTarget.matches(profile, profiles.first)
+            && target.hasOriginalKeys(in: library, allowingMissing: true)
+    }
+
+    /// The worker keeps reporting while the question is open. Before it's told to stop, its own row
+    /// need only name the same work. What it leaves behind is compared in full.
+    fileprivate func covers(_ current: ConnectionRemoval, moving: UUID? = nil) -> Bool {
+        window == current.window && demo == current.demo && downloads == current.downloads && transfers == current.transfers
+            && folders.elementsEqual(current.folders) { asked, row in
+                asked.matchesRecord(row) || (row.id == moving && asked.transferring && asked.namesSameWork(as: row))
+            }
     }
 }
 
@@ -63,7 +124,7 @@ final class AppModel {
         }
     }
     enum Sheet: Identifiable {
-        case connection(UUID?), settings, quickOpen, offlineDocument(OfflinePin), offlineFiles, downloads, transfers, copy(ConnectionProfile, [RemoteEntry]), move(ConnectionProfile, String, [RemoteEntry], Bool), trust(HostEndpoint, HostKeyDetails), changed(HostEndpoint, HostKeyDetails, HostKeyDetails), unlock(IdentityMetadata)
+        case connection(UUID?), settings, quickOpen, offlineDocument(OfflinePin), offlineFiles, downloads, transfers, folderTransfers, copy(ConnectionProfile, [RemoteEntry]), move(ConnectionProfile, String, [RemoteEntry], Bool), trust(HostEndpoint, HostKeyDetails), changed(HostEndpoint, HostKeyDetails, HostKeyDetails), unlock(IdentityMetadata)
         var id: String {
             switch self {
             case .connection: return "connection"
@@ -73,6 +134,7 @@ final class AppModel {
             case .offlineFiles: return "offlineFiles"
             case .downloads: return "downloads"
             case .transfers: return "transfers"
+            case .folderTransfers: return "folderTransfers"
             case .copy: return "copy"
             case .move: return "move"
             case .trust: return "trust"
@@ -118,12 +180,159 @@ final class AppModel {
     private let transferTransport: (any RemoteFileUploading)?
     private let demoTransferTransport = DemoRemoteFileService()
     var uploadTransport: (any RemoteFileUploading)? { demo ? demoTransferTransport : transferTransport }
+    let folderSession: FolderTransferSession?
+    let folderTransferError: String?
+    // A later window can open the manager after this window failed. Keep
+    // only a stop path, independent of that window's lifetime. No registration,
+    // access to its list in the UI, or permission to submit work comes with it.
+    @ObservationIgnored private weak var recoveredFolderQueue: (any FolderTransferQueue)?
+    private var folderQueueForStopping: (any FolderTransferQueue)? {
+        demo ? nil : folderSession?.queue ?? recoveredFolderQueue
+    }
+    @ObservationIgnored private var folderSessionRevision = 0
+    @ObservationIgnored private var folderConnectionRevisions: [UUID: Int] = [:]
+    func folderTransferRevision(for id: UUID) -> Int {
+        folderSessionRevision &+ folderConnectionRevisions[id, default: 0]
+    }
+    var exportingFolder: UUID?
+    /// The queue has a single outstanding review. Only the window which asked
+    /// for it may display or submit it, even if several share this connection.
+    func discardFolderUploadReviews(where matches: (FolderTransfer) -> Bool = { _ in true }) {
+        guard let queue = folderQueueForStopping else { return }
+        for window in Self.windows.allObjects where window.metadataStore === metadataStore && window.folderSession?.queue === queue {
+            if let review = window.folderUploadReview, matches(review.request.item) {
+                window.folderUploadReview = nil
+            }
+        }
+    }
+    private var reviewedFolders = Set<UUID>()
+    private struct ActiveFolder: Equatable {
+        let queue: ObjectIdentifier
+        let job: UUID
+    }
+    private var activeFolder: ActiveFolder? {
+        guard let queue = folderQueueForStopping, let id = queue.activeID else { return nil }
+        return ActiveFolder(queue: ObjectIdentifier(queue), job: id)
+    }
+    private struct TransferHold {
+        let includesFiles: Bool
+        let stoppingFolder: ActiveFolder?
+        let matches: (ConnectionProfile) -> Bool
+    }
+    private var transferHolds: [UUID: TransferHold] = [:]
+    @ObservationIgnored private var deletingConnections = Set<UUID>()
+    private(set) var foldersAwaitingListing = Set<UUID>()
+    /// A second window can try to start work while an edit, trust reset or disconnect
+    /// is waiting for the previous worker to drain. Close admission across this library.
+    private func holdTransfers(includingFiles: Bool = false, stoppingFolder: ActiveFolder? = nil,
+                               where matches: @escaping (ConnectionProfile) -> Bool) -> () -> Void {
+        guard !demo else { return {} }
+        let id = UUID()
+        transferHolds[id] = TransferHold(includesFiles: includingFiles, stoppingFolder: stoppingFolder, matches: matches)
+        discardFolderUploadReviews { matches($0.profile) }
+        for window in Self.windows.allObjects where window.metadataStore === metadataStore {
+            for connection in window.metadata.connections where matches(connection) {
+                window.folderConnectionRevisions[connection.id, default: 0] &+= 1
+            }
+        }
+        return { [weak self] in self?.transferHolds[id] = nil }
+    }
+    func canStartFolderTransfer(on profile: ConnectionProfile) -> Bool {
+        isForeground && !isDisconnecting && disconnectWork == nil && demoSwitch == nil && !demo
+            && !foldersAwaitingListing.contains(profile.id) && !folderChangeInProgress(on: profile)
+    }
+    /// A successful read or preview also calls markConnected. Only a fresh
+    /// listing can authorise selecting a folder again after a trust reset.
+    func didListFolder(on profile: ConnectionProfile, generation: Int) {
+        let id = profile.id
+        guard generation == listingGeneration(id), isForeground, !isDisconnecting else { return }
+        if foldersAwaitingListing.contains(id) {
+            // A disconnect still waiting for a folder worker says nothing against a listing begun since.
+            guard !routeChangeInProgress(on: profile), FolderTransferTarget.matches(profile, self.profile(id)) else { return }
+            foldersAwaitingListing.remove(id)
+            folderConnectionRevisions[id, default: 0] &+= 1
+        }
+        markConnected(id)
+    }
+    private func folderChangeInProgress(on profile: ConnectionProfile) -> Bool {
+        Self.windows.allObjects.contains { window in
+            window.metadataStore === metadataStore && window.transferHolds.values.contains { $0.matches(profile) }
+        }
+    }
+    /// An edit, a removal or a trust reset, which hold back ordinary files as well.
+    private func routeChangeInProgress(on profile: ConnectionProfile) -> Bool {
+        Self.windows.allObjects.contains { window in
+            window.metadataStore === metadataStore && window.transferHolds.values.contains { $0.includesFiles && $0.matches(profile) }
+        }
+    }
+    /// Each ordinary queue is shared by all windows. While the old route
+    /// drains, neither a new selection nor Retry may put it straight back.
+    private func canQueueFile(on profile: ConnectionProfile) -> Bool {
+        guard !demo, routeChangeInProgress(on: profile) else { return true }
+        errorMessage = "This connection is changing. Wait until it finishes before transferring files."
+        return false
+    }
+    /// A transfer remains visible from the toolbar until its result has been
+    /// seen in this window. Never mark an active or draining job as reviewed.
+    var folderTransferNotice: FolderTransfer? {
+        guard let queue = folderTransfers, queue.activeID == nil else { return nil }
+        let unseen = queue.items.lazy.filter {
+            !$0.removingLocalFiles && !self.reviewedFolders.contains($0.id)
+                && ($0.state != .cancelled || $0.removalGuidance != nil || $0.awaitingConfirmation > 0)
+        }
+        return unseen.first(where: \.needsAttention) ?? unseen.first
+    }
+    func reviewFolderTransfers() {
+        guard let queue = folderTransfers else { return }
+        reviewedFolders = Set(queue.items.lazy.filter { $0.id != queue.activeID && !$0.removingLocalFiles }.map(\.id))
+    }
+    /// Retry and detached local cleanup reuse the old row's ID. Only after
+    /// admission succeeds does every sharing window have a new result to see.
+    func markFolderResultsUnseen(_ ids: Set<UUID>) {
+        guard let queue = folderTransfers else { return }
+        for window in Self.windows.allObjects where window.metadataStore === metadataStore && window.folderSession?.queue === queue {
+            window.reviewedFolders.subtract(ids)
+        }
+    }
+    func prepareFolderExport(_ id: UUID) throws -> URL? {
+        guard isForeground, !isDisconnecting, exportingFolder == nil, let queue = folderTransfers,
+              let item = queue.items.first(where: { $0.id == id }), item.action(activeID: queue.activeID) == .save else { return nil }
+        guard !folderChangeInProgress(on: item.profile) else {
+            errorMessage = "This connection is changing. Wait until it finishes before saving the folder."
+            return nil
+        }
+        let url = try queue.completedURL(id)
+        exportingFolder = id
+        return url
+    }
+    private func mayRemoveFolder(_ id: UUID) -> Bool {
+        guard !Self.windows.allObjects.contains(where: { $0.metadataStore === metadataStore && $0.exportingFolder == id }) else {
+            errorMessage = "Finish saving this folder to Files before removing it."
+            return false
+        }
+        return true
+    }
+    func removeFolderTransfer(_ id: UUID) {
+        guard let queue = folderTransfers else { return }
+        guard queue.activeID != id else {
+            errorMessage = "Wait until this transfer has stopped before removing it."
+            return
+        }
+        guard mayRemoveFolder(id) else { return }
+        discardFolderUploadReviews { $0.id == id }
+        do {
+            try queue.remove(id)
+            markFolderResultsUnseen([id])
+        } catch { errorMessage = error.localizedDescription }
+    }
     /// Counts what uploads and copies have added to each folder and what was renamed, moved, deleted or
     /// saved in it, so one on screen lists itself again. The queue keeps the count, since every window
     /// shares it: the change may have been made in another. A window without a queue counts its own.
     func folderChangeCount(_ id: UUID, path: String) -> Int { folderArrivalCount(id, path: path) &+ folderEditCount(id, path: path) }
     /// The uploads and copies among them.
-    func folderArrivalCount(_ id: UUID, path: String) -> Int { transfers?.arrivals(on: id, in: path) ?? 0 }
+    func folderArrivalCount(_ id: UUID, path: String) -> Int {
+        (transfers?.arrivals(on: id, in: path) ?? 0) &+ (folderTransfers?.changes(on: id, in: path) ?? 0)
+    }
     /// What was renamed, moved, deleted or saved among them. A listing begun before one of these may still
     /// hold what has gone, so it is never shown after it.
     func folderEditCount(_ id: UUID, path: String) -> Int {
@@ -223,9 +432,15 @@ final class AppModel {
         if case .file(let id, let entry) = routes.last { return FullScreenFile(connectionID: id, path: entry.path) }
         return nil
     }
-    var sheet: Sheet?
+    var sheet: Sheet? {
+        didSet {
+            if let oldValue, oldValue.id != sheet?.id { folderUploadReview = nil }
+        }
+    }
     var errorMessage: String?
-    var sessionRevision = 0
+    var sessionRevision = 0 {
+        didSet { if oldValue != sessionRevision { folderUploadReview = nil } }
+    }
     var connectionStates: [UUID: String] = [:]
     @ObservationIgnored private var declinedConfirmations: Set<UUID> = []
     private var mediaSecurityFailures: [UUID: String] = [:]
@@ -276,7 +491,20 @@ final class AppModel {
         }
     }
     var demo = false
-    var isForeground = true
+    var isForeground = true {
+        didSet {
+            guard isForeground != oldValue else { return }
+            if !isForeground {
+                // The scene relay calls this synchronously. No worker may hand
+                // a slot to its next file while the background close is queued.
+                downloads?.setForeground(false, sceneID: downloadSceneRegistration?.id)
+                transfers?.setForeground(false, sceneID: downloadSceneRegistration?.id)
+                folderSessionRevision &+= 1
+            }
+            guard !demo else { return }
+            folderSession?.foregroundChanged(isForeground)
+        }
+    }
     private(set) var isDisconnecting = false
     private var disconnectWork: Task<Void, Never>?
     @ObservationIgnored private var disconnectKeepsKeys = false
@@ -300,7 +528,7 @@ final class AppModel {
     private let sortStore: FolderSortStore
     init(directory: URL, fileService: (any RemoteFileService)? = nil, publicKeyInstaller: (any PublicKeyInstalling)? = nil,
          preferences: UserDefaults = .standard, identities suppliedStore: IdentityStore? = nil,
-         initiallyForeground: Bool = true) throws {
+         initiallyForeground: Bool = true, folderSession suppliedFolderSession: FolderTransferSession? = nil) throws {
         let identities = suppliedStore ?? IdentityStore.shared(directory: directory)
         self.isForeground = initiallyForeground
         searchIndexDirectory = directory.appendingPathComponent("SearchIndexes-v1", isDirectory: true)
@@ -325,15 +553,36 @@ final class AppModel {
         downloadTransport = fileService ?? SFTPRemoteFileService(identityStore: identities, trustStore: trust, metadataStore: metadataStore)
         transferTransport = fileService.map { $0 as? any RemoteFileUploading }
             ?? MultiHostFileService(identityStore: identities, trustStore: trust, metadataStore: metadataStore)
+        if fileService != nil {
+            // An injected browser must never gain a route to a real server.
+            folderSession = suppliedFolderSession
+            folderTransferError = nil
+        } else {
+            do {
+                folderSession = try FolderTransferSession(directory: directory, identities: identities, trust: trust, metadata: metadataStore)
+                folderTransferError = nil
+            } catch {
+                folderSession = nil
+                folderTransferError = "Couldn’t open the protected folder transfers. Unlock this device and reopen the app. " + error.localizedDescription
+            }
+        }
+        folderSession?.setForeground(initiallyForeground)
+        if fileService == nil, let queue = folderSession?.queue {
+            for window in Self.windows.allObjects where window.metadataStore === metadataStore && window.folderTransferError != nil {
+                window.recoveredFolderQueue = queue
+            }
+        }
         Self.windows.add(self)
     }
     deinit {
         // A scene may be discarded without a background callback. Selectively lock any keys
         // no surviving foreground window is using or unlocking, or clear all when none remain.
-        Task { @MainActor [identities, metadataStore] in
+        Task { @MainActor [identities, metadataStore, folderSession] in
+            let drain = folderSession?.leave()
             let retained = Self.retainedKeys(metadataStore: metadataStore, identities: identities)
             if retained.isEmpty { await identities.clearSession() }
             else { await identities.clearSession(keeping: retained) }
+            await drain?.value
         }
     }
     func load() async {
@@ -390,25 +639,45 @@ final class AppModel {
             if changed { Task { await lockUnreferencedKeys() } }
             return
         }
-        guard value != metadata else { return }
         let previous = metadata.connections
+        // A change in the UTF-8 spelling of the account or starting folder can
+        // address another resource even though the strings compare equal.
+        let affected = Set(previous.filter { old in
+            !value.connections.contains { FolderTransferTarget.matches(old, $0) }
+        }.map(\.id))
+        guard value != metadata || !affected.isEmpty else { return }
         metadata = value
         libraryReplacements += 1
         // A connection edited or removed elsewhere is treated as one edited or removed here: what
         // was read through its old settings isn't shown under the new ones, and its session ends.
-        let affected = Set(previous.filter { !value.connections.contains($0) }.map(\.id))
         guard !affected.isEmpty else { return }
         // Its downloads stop as they did in the window that changed it. That window stopped those it knew of;
         // these are any this one started on the connection as it was, before it heard. A download started on the
         // connection as it is now goes on, however late this window hears.
         let current = value.connections
+        if let review = folderUploadReview, affected.contains(review.request.item.profile.id) { folderUploadReview = nil }
+        for id in affected { folderConnectionRevisions[id, default: 0] &+= 1 }
+        let retired = Task {
+            guard folderQueueForStopping?.activeID != nil else { return }
+            let saved = await metadataStore.snapshot().connections
+            await interruptFolderTransfer(reason: Self.changedConnectionTransferMessage) { profile in
+                affected.contains(profile.id) && !current.contains { FolderTransferTarget.matches(profile, $0) }
+                    && !saved.contains { FolderTransferTarget.matches(profile, $0) }
+            }
+        }
         if let downloads {
-            Task { await downloads.interrupt(reason: Self.changedConnectionDownloadMessage) { affected.contains($0.profile.id) && !current.contains($0.profile) } }
+            Task.immediate {
+                await downloads.interrupt(reason: Self.changedConnectionDownloadMessage) { item in
+                    affected.contains(item.profile.id) && !current.contains { FolderTransferTarget.matches(item.profile, $0) }
+                }
+            }
         }
         if let transfers {
-            Task {
+            Task.immediate {
                 await transfers.interrupt(reason: Self.changedConnectionTransferMessage) { item in
-                    item.profiles.contains { affected.contains($0.id) && !current.contains($0) }
+                    item.profiles.contains { profile in
+                        affected.contains(profile.id) && !current.contains { FolderTransferTarget.matches(profile, $0) }
+                    }
                 }
             }
         }
@@ -416,22 +685,23 @@ final class AppModel {
         affected.forEach { forgetListings(of: $0); parkedRoutes[$0] = nil }
         guard affected.contains(where: { connectionStates[$0] != nil || foregroundConnectionID == $0 }) else {
             // No session to end, but keys are kept after a reset or Demo, so one nothing uses now is locked.
-            Task { await lockUnreferencedKeys() }
+            Task { await retired.value; await lockUnreferencedKeys() }
             return
         }
         sessionRevision += 1
         Task {
+            await retired.value
             await disconnect(preservingDownloads: true, keepingKeys: true)
             await lockUnreferencedKeys()
         }
     }
     /// Changes this window's copy of the library at once and then the saved one, which another window may
     /// have changed since: see `MetadataStore.update`.
-    @discardableResult private func updateLibrary(_ change: @escaping @Sendable (inout AppMetadata) -> Void) async -> Bool {
-        change(&metadata)
-        guard !demo else { return true }
-        let replacements = libraryReplacements
+    @discardableResult private func updateLibrary(_ change: @escaping @Sendable (inout AppMetadata) throws -> Void) async -> Bool {
         do {
+            try change(&metadata)
+            guard !demo else { return true }
+            let replacements = libraryReplacements
             ownSaveFinished(try await metadataStore.update(origin: libraryOrigin, change), replacements: replacements)
             return true
         } catch {
@@ -470,11 +740,23 @@ final class AppModel {
             loaded.hasForegroundWindow = foreground
             backgroundTransfers = coordinator
             loaded.didChange = { [weak coordinator, weak loaded] in
-                guard let coordinator, let loaded else { return }
-                coordinator.update(loaded)
+                guard let loaded else { return }
+                coordinator?.update(loaded)
+                // The last member to stop need not be the one that succeeded.
+                // Each window reports only its own completions for this queue.
+                if !loaded.hasPendingTransfers {
+                    for window in Self.windows.allObjects where window.transfers === loaded {
+                        window.reportFinishedTransfers()
+                    }
+                }
             }
             queue = loaded; transferError = nil
         } catch { queue = nil; transferError = error.localizedDescription }
+        if transfers !== queue {
+            finishedSinceIdle.removeAll()
+            transferNoticeTask?.cancel()
+            transferNotice = nil
+        }
         do {
             let manager = try DownloadManager.shared(directory: demo ? downloadDirectory.appendingPathComponent("Demo", isDirectory: true) : downloadDirectory)
             manager.protectedDataAvailable = { UIApplication.shared.isProtectedDataAvailable }
@@ -494,7 +776,7 @@ final class AppModel {
         } catch { downloads = nil; transfers = nil; downloadSceneRegistration = nil; downloadError = error.localizedDescription }
     }
     func enqueueDownload(profile: ConnectionProfile, entry: RemoteEntry) {
-        guard isForeground, !isDisconnecting, disconnectWork == nil, let downloads else { return }
+        guard isForeground, !isDisconnecting, disconnectWork == nil, let downloads, canQueueFile(on: profile) else { return }
         do {
             try downloads.enqueue(profile: profile, entry: entry.selectedForTransfer, service: demo ? demoDownloadTransport : downloadTransport,
                 onFailure: queueFailureHandler())
@@ -506,24 +788,26 @@ final class AppModel {
     var copySlots: Int {
         guard canTransfer, let transfers else { return 0 }
         return TransferManager.maximumItems - transfers.items.filter {
-            $0.id == transfers.activeID || ($0.state != .completed && $0.state != .cancelled)
+            transfers.isActive($0.id) || ($0.state != .completed && $0.state != .cancelled)
         }.count
     }
     func enqueueDownloads(profile: ConnectionProfile, entries: [RemoteEntry]) {
-        guard isForeground, !isDisconnecting, disconnectWork == nil, let downloads else { return }
+        guard isForeground, !isDisconnecting, disconnectWork == nil, let downloads, canQueueFile(on: profile) else { return }
+        let files = entries.filter { $0.kind == .file }
+        let results = downloads.enqueueSelection(profile: profile, entries: files,
+            service: demo ? demoDownloadTransport : downloadTransport, onFailure: queueFailureHandler())
         var failures = [String]()
-        for entry in entries where entry.kind == .file {
-            do {
-                try downloads.enqueue(profile: profile, entry: entry.selectedForTransfer,
-                                      service: demo ? demoDownloadTransport : downloadTransport,
-                                      onFailure: queueFailureHandler())
-            } catch { failures.append("\(RemotePath.displayName(entry.name)) — \(error.localizedDescription)") }
+        for (entry, result) in zip(files, results) {
+            if case .failure(let error) = result {
+                failures.append("\(RemotePath.displayName(entry.name)) — \(error.localizedDescription)")
+            }
         }
         if !failures.isEmpty { errorMessage = "\(failures.count) couldn’t be queued.\n" + failures.prefix(3).joined(separator: "\n") }
     }
     func pauseDownload(_ id: UUID) { downloads?.pause(id) }
     func retryDownload(_ item: ManagedDownload) {
-        guard isForeground, !isDisconnecting, disconnectWork == nil, let profile = profile(item.profile.id) else { return }
+        guard isForeground, !isDisconnecting, disconnectWork == nil, let profile = profile(item.profile.id),
+              canQueueFile(on: profile) else { return }
         do {
             try downloads?.retry(item.id, profile: profile, service: demo ? demoDownloadTransport : downloadTransport,
                 onFailure: queueFailureHandler())
@@ -576,7 +860,7 @@ final class AppModel {
         var used = Set<String>()
         for file in files {
             guard canTransfer, self.transfers === transfers, sessionRevision == revision,
-                  self.profile(profile.id) == profile, !Task.isCancelled else { return }
+                  self.profile(profile.id) == profile, !Task.isCancelled, canQueueFile(on: profile) else { return }
             let held = Self.heldName(for: file, among: taken), name = held ?? file.lastPathComponent
             let conflict: UploadConflictPolicy
             if held != nil {
@@ -594,7 +878,8 @@ final class AppModel {
     /// Queues copies of files on one server into a folder on another, or elsewhere on the same one.
     func enqueueCopies(_ entries: [RemoteEntry], from source: ConnectionProfile, to profile: ConnectionProfile, directory: String,
                        taken: Set<RemotePathKey> = [], answer: UploadConflictPolicy? = nil) {
-        guard canTransfer, let transfers, let transport = uploadTransport else { return }
+        guard canTransfer, let transfers, let transport = uploadTransport,
+              canQueueFile(on: source), canQueueFile(on: profile) else { return }
         var used = Set<RemotePathKey>()
         transfers.savingOnce {
             for entry in entries {
@@ -616,7 +901,7 @@ final class AppModel {
     func pauseTransfer(_ id: UUID) { transfers?.pause(id) }
     /// Continues from the bytes the server kept, after a pause or a failure. `conflict` answers a name that turned out to be taken.
     func retryTransfer(_ item: ManagedTransfer, conflict: UploadConflictPolicy? = nil) {
-        guard canTransfer, let transport = uploadTransport else { return }
+        guard canTransfer, let transport = uploadTransport, item.profiles.allSatisfy({ canQueueFile(on: $0) }) else { return }
         seenTransferProblems.remove(item.id)
         do {
             try transfers?.retry(item.id, profiles: item.profiles.compactMap { profile($0.id) }, conflict: conflict, service: transport,
@@ -655,7 +940,7 @@ final class AppModel {
         return { [weak self] item in
             guard let self, self.demo == queuedInDemo else { return }
             self.folderChanged(item.destination.id, path: item.directory)
-            self.noteFinished(item)
+            self.finishedSinceIdle.append(item)
         }
     }
     /// What the toolbar button says for a few seconds once the queue has nothing left: a transfer into a folder
@@ -663,20 +948,20 @@ final class AppModel {
     private(set) var transferNotice: String?
     @ObservationIgnored private var transferNoticeTask: Task<Void, Never>?
     @ObservationIgnored private var finishedSinceIdle: [ManagedTransfer] = []
-    private func noteFinished(_ item: ManagedTransfer) {
-        finishedSinceIdle.append(item)
-        guard transfers?.items.contains(where: { $0.isPending && $0.id != item.id }) != true else { return }
+    private func reportFinishedTransfers() {
+        guard let item = finishedSinceIdle.last else { return }
         let finished = finishedSinceIdle
         finishedSinceIdle = []
         let folder = RemotePath.displayName(RemotePath.name(of: item.directory))
         let verb = finished.allSatisfy(\.isCopy) ? "Copied" : finished.contains(where: \.isCopy) ? "Transferred" : "Uploaded"
         transferNotice = finished.count == 1 ? "\(verb) \(RemotePath.displayName(item.filename)) to \(folder)" : "\(verb) \(finished.count) files"
         transferNoticeTask?.cancel()
-        transferNoticeTask = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(4))
+        transferNoticeTask = Task { [weak self, waitForNotice = transferNoticePause] in
+            try? await waitForNotice()
             if !Task.isCancelled { self?.transferNotice = nil }
         }
     }
+    @ObservationIgnored var transferNoticePause: @MainActor () async throws -> Void = { try await Task.sleep(for: .seconds(4)) }
     /// A file arrived in this folder. What is remembered of it is checked with the server when next shown;
     /// a view showing it now lists it again, by `folderChangeCount`.
     private func folderChanged(_ id: UUID, path: String) {
@@ -932,10 +1217,17 @@ final class AppModel {
         metadata.connections.first { $0.identityID == identity.id }
     }
     @discardableResult func saveConnection(_ value: ConnectionProfile) async -> Bool {
+        guard demo || !Self.windows.allObjects.contains(where: {
+            $0.metadataStore === metadataStore && $0.deletingConnections.contains(value.id)
+        }) else {
+            errorMessage = "This connection is being deleted. Check the saved connections before trying again."
+            return false
+        }
         // Its downloads stop, in every window: its server, account or key may have changed, and Retry won't
         // continue one across a changed connection. Other connections' downloads go on.
-        await downloads?.interrupt(reason: Self.changedConnectionDownloadMessage) { $0.profile.id == value.id }
-        await transfers?.interrupt(reason: Self.changedConnectionTransferMessage) { $0.profiles.contains { $0.id == value.id } }
+        let release = holdTransfers(includingFiles: true) { $0.id == value.id }
+        defer { release() }
+        await interruptTransfers { $0.id == value.id }
         // A connection being added has no session and nothing read through it, so the servers already
         // connected stay connected and their folders aren't listed again. An edit ends every session.
         let previous = profile(value.id)
@@ -964,39 +1256,91 @@ final class AppModel {
     }
     /// The files downloaded through a connection that are still in the Downloads list.
     func downloads(from profile: ConnectionProfile) -> [ManagedDownload] {
-        downloads?.items.filter { $0.profile.id == profile.id } ?? []
+        downloads?.items.filter { ConnectionRemoval.includesTransfer($0.profile, for: profile) } ?? []
+    }
+    func connectionRemoval(for profile: ConnectionProfile) -> ConnectionRemoval {
+        let matchingTransfers = transfers(using: profile).filter { item in
+            item.profiles.allSatisfy { $0.id != profile.id || ConnectionRemoval.includesTransfer($0, for: profile) }
+        }
+        return ConnectionRemoval(window: libraryOrigin, demo: demo, target: folderTransferTarget(profile),
+                                 downloads: downloads(from: profile).map(\.id), transfers: matchingTransfers.map(\.id),
+                                 folders: folders(from: profile))
     }
     func removeConnection(_ profile: ConnectionProfile, removingDownloads: Bool = false) async {
-        await downloads?.interrupt(reason: Self.changedConnectionDownloadMessage) { $0.profile.id == profile.id }
-        await transfers?.interrupt(reason: Self.changedConnectionTransferMessage) { $0.profiles.contains { $0.id == profile.id } }
+        await removeConnection(connectionRemoval(for: profile), removingDownloads: removingDownloads)
+    }
+    func removeConnection(_ question: ConnectionRemoval, removingDownloads: Bool = false) async {
+        guard !Task.isCancelled else { return }
+        if !demo, let folderTransferError { errorMessage = folderTransferError; return }
+        let profile = question.profile, id = profile.id
+        guard question.matches(metadata), question.target.revision == folderTransferRevision(for: id),
+              question.covers(connectionRemoval(for: profile), moving: folderTransfers?.activeID),
+              !folderChangeInProgress(on: profile), demoSwitch == nil else {
+            errorMessage = ConnectionRemoval.changed
+            return
+        }
+        let removing = Set(question.folders.filter { removingDownloads || $0.direction == .upload }.map(\.id))
+        guard removing.allSatisfy(mayRemoveFolder) else { return }
+        let matches = { (candidate: ConnectionProfile) in ConnectionRemoval.includesTransfer(candidate, for: profile) }
+        let release = holdTransfers(includingFiles: true, where: matches)
+        defer { release() }
+        let revision = folderTransferRevision(for: id)
+        // Signal all three queues before suspending. A save in a sibling
+        // during the drain invalidates this decision, even if it edits back.
+        await interruptTransfers(where: matches)
+        if !removing.isEmpty { await folderTransfers?.drainUploadInspection(for: removing) }
+        let saved = demo ? metadata : await metadataStore.snapshot()
+        guard !Task.isCancelled else { return }
+        guard revision == folderTransferRevision(for: id), demoSwitch == nil, question.matches(saved), question.matches(metadata),
+              question.covers(connectionRemoval(for: profile)) else {
+            errorMessage = ConnectionRemoval.changed
+            return
+        }
+        guard removing.allSatisfy(mayRemoveFolder) else { return }
+        // No further suspension between checking the evidence and retiring
+        // these rows. Keep a new edit out until cleanup by connection ID ends.
+        if !demo { deletingConnections.insert(id) }
+        defer { deletingConnections.remove(id) }
+        if !removing.isEmpty {
+            guard let folders = folderTransfers else { errorMessage = ConnectionRemoval.changed; return }
+            do {
+                try folders.remove(removing)
+                markFolderResultsUnseen(removing)
+            } catch {
+                errorMessage = "The connection was kept because its folder transfers couldn’t be removed. " + error.localizedDescription
+                return
+            }
+        }
         if removingDownloads {
-            for item in downloads(from: profile) {
-                do { try downloads?.remove(item.id) } catch { errorMessage = error.localizedDescription }
+            for download in question.downloads {
+                do { try downloads?.remove(download) } catch { errorMessage = error.localizedDescription }
             }
         }
         // An upload or copy can't be retried once its connection is gone, so it goes with it, staged file and all.
-        transfers?.savingOnce { for item in transfers(using: profile) { transfers?.remove(item.id) } }
-        parkedRoutes[profile.id] = nil
+        transfers?.savingOnce { for transfer in question.transfers { transfers?.remove(transfer) } }
+        let removed = await updateLibrary { library in
+            // Check inside the store's mutation too. The window can lag a
+            // saved change, and a UUID survives edits to the account.
+            guard question.matches(library) else { throw RemoteFileError.unavailable(ConnectionRemoval.changed) }
+            library.connections.removeAll { $0.id == id }
+            library.favourites.removeAll { $0.connectionID == id }
+            library.recents.removeAll { $0.connectionID == id }
+        }
+        guard removed else { return }
+        parkedRoutes[id] = nil
         await disconnect(preservingDownloads: true, keepingKeys: true)
         // Images, PDFs and media previewed from it are on disk until they age out.
         await forgetPreviewedFiles()
-        routes.removeAll { $0.connectionID == profile.id }
+        routes.removeAll { $0.connectionID == id }
         sessionRevision += 1
-        do { try await searchIndexStore().remove(connectionID: profile.id) }
+        do { try await searchIndexStore().remove(connectionID: id) }
         catch { errorMessage = error.localizedDescription }
-        let id = profile.id
         await editorDrafts?.removeAll(connectionID: id)
         if !demo {
             do { try await readingPositions.remove(connectionID: id) }
             catch { errorMessage = error.localizedDescription }
             sortStore.remove(connectionID: id)
         }
-        let removed = await updateLibrary { library in
-            library.connections.removeAll { $0.id == id }
-            library.favourites.removeAll { $0.connectionID == id }
-            library.recents.removeAll { $0.connectionID == id }
-        }
-        guard removed else { return }
         await lockUnreferencedKeys()
         await forgetUnusedHostKeys(of: profile)
     }
@@ -1005,7 +1349,7 @@ final class AppModel {
     private func forgetUnusedHostKeys(of removed: ConnectionProfile) async {
         guard !demo else { return }
         let remaining = metadata.connections + (await metadataStore.snapshot().connections)
-        for endpoint in HostEndpoint.all(of: removed) where !remaining.contains(where: { $0.id != removed.id && HostEndpoint.all(of: $0).contains(endpoint) }) {
+        for endpoint in HostEndpoint.all(of: removed) where !remaining.contains(where: { HostEndpoint.all(of: $0).contains(endpoint) }) {
             do { try await trust.reset(endpoint: endpoint) } catch { errorMessage = error.localizedDescription }
         }
     }
@@ -1033,7 +1377,10 @@ final class AppModel {
     /// Every way of resetting trust comes through here. Returns whether the key was forgotten.
     /// `profile` is the connection it was asked from, whose indexes go whether or not it is saved.
     @discardableResult func resetTrust(endpoint: HostEndpoint, of profile: ConnectionProfile? = nil) async -> Bool {
-        await interruptDownloads(through: endpoint)
+        let release = holdTransfers(includingFiles: true) { HostEndpoint.all(of: $0).contains(endpoint) }
+        defer { release() }
+        let reason = "This server's trusted key was forgotten. Retry to check it again and continue."
+        await interruptTransfers(reason: reason) { HostEndpoint.all(of: $0).contains(endpoint) }
         await disconnect(preservingDownloads: true, keepingKeys: true)
         let saved = demo ? [] : await metadataStore.snapshot().connections
         var connections = (metadata.connections + saved).filter { HostEndpoint.all(of: $0).contains(endpoint) }.map(\.id)
@@ -1045,15 +1392,64 @@ final class AppModel {
         }
         await forgetPreviewedFiles()
         // Forgetting trust must remain possible even when the local search cache is damaged.
-        do { try await trust.reset(endpoint: endpoint); return true }
+        do {
+            try await trust.reset(endpoint: endpoint)
+            await retireBrowsing(through: endpoint)
+            return true
+        }
         catch { errorMessage = error.localizedDescription; return false }
     }
-    /// Stops every download that reaches a server whose trusted key is being forgotten, directly or through it
-    /// as a jump host, whichever connection it was started from. Downloads from other servers go on.
-    private func interruptDownloads(through endpoint: HostEndpoint) async {
-        let reason = "This server's trusted key was forgotten. Retry to check it again and continue."
-        await downloads?.interrupt(reason: reason) { HostEndpoint.all(of: $0.profile).contains(endpoint) }
-        await transfers?.interrupt(reason: reason) { $0.profiles.contains { HostEndpoint.all(of: $0).contains(endpoint) } }
+    /// Retire only routes that used this key in sibling windows. The resetting
+    /// window already closed its browser, but could have reopened a session
+    /// during index cleanup. Keep admission held until every such session closes.
+    private func retireBrowsing(through endpoint: HostEndpoint) async {
+        var closing: [(AppModel, UUID)] = []
+        for window in Self.windows.allObjects where window.metadataStore === metadataStore && !window.demo {
+            for profile in window.metadata.connections where HostEndpoint.all(of: profile).contains(endpoint) {
+                let id = profile.id
+                window.foldersAwaitingListing.insert(id)
+                window.connectionFailureRevisions[id, default: 0] &+= 1
+                if window === self {
+                    window.forgetListings(of: id)
+                } else {
+                    window.endBrowsing(id)
+                }
+                closing.append((window, id))
+            }
+        }
+        for (window, id) in closing {
+            await window.closeHostSession(id)
+            // A sibling can reopen the route while we're closing an earlier
+            // window. A listing begun on that old session must also expire.
+            window.forgetListings(of: id)
+        }
+    }
+    func interruptFolderTransfer(reason: String, where matches: (ConnectionProfile) -> Bool) async {
+        guard let queue = folderQueueForStopping else { return }
+        discardFolderUploadReviews { matches($0.profile) }
+        guard let active = queue.activeProfile, matches(active) else { return }
+        await queue.interrupt(reason: reason)
+    }
+    /// The scoped interrupts mark queued jobs and signal workers before their
+    /// first suspension. Start them on this actor without giving a finishing
+    /// file a chance to hand its connection to another matching file.
+    private func interruptTransfers(reason: String? = nil, where matches: @escaping (ConnectionProfile) -> Bool) async {
+        let downloadsStop = Task.immediate { [downloads] in
+            guard let downloads else { return }
+            await downloads.interrupt(reason: reason ?? Self.changedConnectionDownloadMessage) { matches($0.profile) }
+        }
+        let transferReason = reason ?? Self.changedConnectionTransferMessage
+        let transfersStop = Task.immediate { [transfers] in
+            guard let transfers else { return }
+            await transfers.interrupt(reason: transferReason) { $0.profiles.contains(where: matches) }
+        }
+        let folderStop = Task.immediate { await interruptFolderTransfer(reason: transferReason, where: matches) }
+        for profile in metadata.connections where matches(profile) && connectionStates[profile.id] != nil {
+            await closeHostSession(profile.id)
+        }
+        await downloadsStop.value
+        await transfersStop.value
+        await folderStop.value
     }
     static let changedConnectionDownloadMessage = "This download's connection was changed or removed. Download the file again."
     static let changedConnectionTransferMessage = "A connection this transfer uses was changed or removed. Start it again."
@@ -1127,6 +1523,7 @@ final class AppModel {
         guard !isDisconnecting, isConnectionSecurityError(error) || SFTPRemoteFileService.isTransportFailure(error) else { return }
         connectionFailureRevisions[profile.id, default: 0] += 1
         connectionStates[profile.id] = Self.disconnectedState
+        if folderUploadReview?.request.item.profile.id == profile.id { folderUploadReview = nil }
         if (error as? IdentityError) == .hardwareKeyDeclined {
             declinedConfirmations.insert(profile.id)
         } else {
@@ -1138,6 +1535,25 @@ final class AppModel {
             forgetListings(of: profile.id)
         }
         if let trustError = error as? HostTrustError {
+            func affected(_ target: ConnectionProfile) -> Bool {
+                switch trustError {
+                case .unknown(let endpoint, _), .changed(let endpoint, _, _): HostEndpoint.all(of: target).contains(endpoint)
+                case .invalidKey: target.id == profile.id
+                case .invalidStore: true
+                }
+            }
+            discardFolderUploadReviews { affected($0.profile) }
+            // Browsing can discover a changed key while a separate, already
+            // authenticated folder worker is still using the old connection.
+            if let queue = folderQueueForStopping, let active = queue.activeProfile, let id = queue.activeID, affected(active) {
+                let release = holdTransfers { $0.id == active.id }
+                Task {
+                    defer { release() }
+                    if queue.activeID == id {
+                        await queue.interrupt(reason: "Host key verification failed. Verify the server before retrying.")
+                    }
+                }
+            }
             switch trustError {
             case .unknown(let endpoint, let key): sheet = .trust(endpoint, key)
             case .changed(let endpoint, let previous, let current): sheet = .changed(endpoint, previous, current)
@@ -1179,32 +1595,65 @@ final class AppModel {
         if case RemoteResourceError.outsideDocument = error { return true }
         return false
     }
+    private func requestFolderDisconnect() -> Task<Void, Never>? {
+        let reason = "Disconnected. Reconnect and retry to continue."
+        if let folderSession { return folderSession.requestStop(reason: reason) }
+        guard let queue = folderQueueForStopping else { return nil }
+        return Task.immediate { await queue.interrupt(reason: reason) }
+    }
     /// Ends this window's session. Unlocked keys lock again unless `keepingKeys`: that is for changes to
     /// connections, trust or Demo, which close the connection but must not make every key in this window,
     /// including those downloads and other connections use, ask for its passphrase again. Disconnect and
-    /// backgrounding lock them.
-    func disconnect(preservingDownloads: Bool = false, preservingTransfers: Bool? = nil, keepingListings: Bool = false, keepingKeys: Bool = false) async {
+    /// backgrounding lock them. Returns once the folder worker it stopped has drained.
+    func disconnect(preservingDownloads: Bool = false, preservingTransfers: Bool? = nil, preservingFolders: Bool? = nil,
+                    keepingListings: Bool = false, keepingKeys: Bool = false) async {
+        await closeConnections(preservingDownloads: preservingDownloads, preservingTransfers: preservingTransfers,
+                               preservingFolders: preservingFolders, keepingListings: keepingListings, keepingKeys: keepingKeys)?.value
+    }
+    /// Returns once the sessions have closed and the keys have locked. A Files provider can keep the
+    /// stopped folder worker waiting indefinitely, so the window mustn't wait for it. The task returned
+    /// does, and keeps new folder transfers out of every window until the worker has drained.
+    private func closeConnections(preservingDownloads: Bool, preservingTransfers: Bool?, preservingFolders: Bool?,
+                                  keepingListings: Bool, keepingKeys: Bool) async -> Task<Void, Never>? {
+        folderUploadReview = nil
+        let stopFolders = !(preservingFolders ?? preservingDownloads)
+        let stoppingFolder = stopFolders ? activeFolder : nil
+        let release = stopFolders ? holdTransfers(stoppingFolder: stoppingFolder) { _ in true } : nil
+        let folderDrain = stoppingFolder != nil ? requestFolderDisconnect() : nil
+        // Tell both queues to stop before waiting for either one. A disconnect
+        // joining a close for an edit must also stop any work that close kept.
+        let reason = "Transfer interrupted. Retry to continue."
+        let stopDownloads = !preservingDownloads && (disconnectWork == nil || downloads?.hasPendingDownloads == true)
+        let stopTransfers = !(preservingTransfers ?? preservingDownloads) && (disconnectWork == nil || transfers?.hasPendingTransfers == true)
+        let downloadDrain = stopDownloads ? downloads?.interruptNow(reason: reason) : nil
+        let transferDrain = stopTransfers ? transfers?.interruptNow(reason: reason) : nil
+        if stopDownloads { backgroundDownloads.finish(success: false) }
+        if stopTransfers { backgroundTransfers.finish(success: false) }
         if let disconnectWork {
             // Joining a close that keeps keys must not leave them unlocked for a call that locks them.
             let joinedKeepsKeys = disconnectKeepsKeys
             await disconnectWork.value
-            if joinedKeepsKeys, !keepingKeys { await lockKeysAfterClose() }
-            return
-        }
-        let task = Task {
-            if !preservingDownloads {
-                await downloads?.interrupt(reason: "Transfer interrupted. Retry to continue.")
-                backgroundDownloads.finish(success: false)
+            await downloadDrain?.value
+            await transferDrain?.value
+            if !keepingKeys, joinedKeepsKeys || folderDrain != nil { await lockKeysAfterClose() }
+        } else {
+            let task = Task {
+                await downloadDrain?.value
+                await transferDrain?.value
+                await closeSession(keepingListings: keepingListings, keepingKeys: keepingKeys)
             }
-            if !(preservingTransfers ?? preservingDownloads) {
-                await transfers?.interrupt(reason: "Transfer interrupted. Retry to continue.")
-                backgroundTransfers.finish(success: false)
-            }
-            await closeSession(keepingListings: keepingListings, keepingKeys: keepingKeys)
+            disconnectWork = task; disconnectKeepsKeys = keepingKeys
+            await task.value
+            disconnectWork = nil
         }
-        disconnectWork = task; disconnectKeepsKeys = keepingKeys
-        await task.value
-        disconnectWork = nil
+        guard let folderDrain else { release?(); return nil }
+        return Task {
+            defer { release?() }
+            await folderDrain.value
+            // Another window may have finished using a key in the meantime, and this one may have
+            // connected again: what it has opened since keeps its keys.
+            if !keepingKeys { await lockKeysAfterDisconnecting() }
+        }
     }
     /// Locks the keys no saved connection or jump host uses. Used after an edit or removal, so a key whose
     /// last connection moved to another key or went doesn't stay unlocked. What counts as used is the real
@@ -1224,8 +1673,10 @@ final class AppModel {
         routes = []; sheet = nil; errorMessage = nil
         parkedRoutes = [:]; hostOrder = []
         connectionStates = [:]; clearCaches()
-        await disconnect()
+        let draining = await closeConnections(preservingDownloads: false, preservingTransfers: nil, preservingFolders: nil,
+                                              keepingListings: false, keepingKeys: false)
         isDisconnecting = false
+        await draining?.value
     }
     /// The key exchange of this server's open connection; nil when it isn't connected, and in Demo.
     func keyExchange(of connectionID: UUID) async -> ConnectionKeyExchange? {
@@ -1240,6 +1691,26 @@ final class AppModel {
         }
         guard !isDisconnecting, disconnectWork == nil else { return }
         let id = profile.id
+        let stoppingFolder = folderQueueForStopping?.activeProfile?.id == id ? activeFolder : nil
+        let release = holdTransfers(stoppingFolder: stoppingFolder) { $0.id == id }
+        defer { release() }
+        endBrowsing(id)
+        let folderStop = stoppingFolder != nil ? Task.immediate {
+            await interruptFolderTransfer(reason: "Disconnected. Reconnect and retry to continue.") { $0.id == id }
+        } : nil
+        await closeHostSession(id)
+        await lockKeysAfterDisconnecting()
+        if let folderStop {
+            await folderStop.value
+            // An ordinary transfer may itself have finished in the meantime.
+            await lockKeysAfterDisconnecting()
+        }
+    }
+    private func lockKeysAfterDisconnecting() async {
+        let retained = identitiesInUse(includingDisconnected: true).union(otherWindowsKeys)
+        await identities.clearSession(keeping: retained)
+    }
+    private func endBrowsing(_ id: UUID) {
         indexUpdates.cancel(connection: id)
         routes.removeAll { $0.connectionID == id }
         parkedRoutes[id] = nil; hostOrder.removeAll { $0 == id }
@@ -1249,10 +1720,6 @@ final class AppModel {
         connectionStates[id] = nil; mediaSecurityFailures[id] = nil
         declinedConfirmations.remove(id)
         files.stop(connection: id)
-        await closeHostSession(id)
-        // Its key locks unless a server still connected, or a transfer under way, uses it too.
-        let retained = identitiesInUse(includingDisconnected: true).union(otherWindowsKeys)
-        await identities.clearSession(keeping: retained)
     }
     func cancelUnlock(_ identity: IdentityMetadata) async {
         guard !identitiesInUse(includingDisconnected: false).contains(identity.id),
@@ -1287,6 +1754,13 @@ final class AppModel {
         }.flatMap(\.identityIDs))
         for item in downloads?.items ?? [] where item.state == .queued || item.state == .downloading { inUse.formUnion(item.profile.identityIDs) }
         for item in transfers?.items ?? [] where item.isPending { inUse.formUnion(item.profiles.flatMap(\.identityIDs)) }
+        // Last-scene departure immediately interrupts the row, but a Files
+        // provider can hold its slot open. A disconnect hold also covers the
+        // interval before its stop reaches the manager.
+        if let active = folderTransfers?.activeItem, active.state == .preparing || active.state == .running,
+           let activeFolder, !Self.windows.allObjects.contains(where: { window in
+            window.metadataStore === metadataStore && window.transferHolds.values.contains { $0.stoppingFolder == activeFolder }
+        }) { inUse.formUnion(active.profile.identityIDs) }
         return inUse
     }
     private func closeHostSession(_ id: UUID) async {
@@ -1317,7 +1791,7 @@ final class AppModel {
         } else { routes = [route] }
         parkedRoutes[id] = nil
     }
-    private func closeSession(keepingListings: Bool = false, keepingKeys: Bool = false) async {
+    private func closeSession(keepingListings: Bool, keepingKeys: Bool) async {
         let previousPin = pinTask
         // A deletion still under way stops and says how far it got: closing its connection on purpose is
         // not a failure to report.
@@ -1357,17 +1831,16 @@ final class AppModel {
         // Offline navigation owns no connection or credentials. Keep its stack while the reader
         // releases protected local resources; transient trust/key/edit sheets still disappear.
         switch sheet {
-        case .offlineFiles, .offlineDocument, .downloads, .transfers: break
+        case .offlineFiles, .offlineDocument, .downloads, .transfers, .folderTransfers: break
         default: sheet = nil
         }
         // A deletion or a save that is nearly done finishes over the connection it is using.
         await files.settle()
         // Lock after in-flight file operations settle, and again when the transport drains.
         await lockKeysAfterClose()
-        downloads?.setForeground(false, sceneID: downloadSceneRegistration?.id)
-        transfers?.setForeground(false, sceneID: downloadSceneRegistration?.id)
         await disconnect(preservingDownloads: downloads?.isForeground == true || backgroundDownloads.canContinue,
-                         preservingTransfers: transfers?.isForeground == true || backgroundTransfers.canContinue, keepingListings: true)
+                         preservingTransfers: transfers?.isForeground == true || backgroundTransfers.canContinue,
+                         preservingFolders: true, keepingListings: true)
     }
     var revealRequest: (id: UUID, connection: UUID, path: RemotePathKey)?
     /// Consume the navigation request once, independently of whether the file still exists.
@@ -1612,6 +2085,9 @@ final class AppModel {
         // Other windows' downloads go on. This window's place among the queue's windows goes when `loadDownloads`
         // replaces its registration; if no window is then left in the foreground, the queue is interrupted as when
         // the last window closes.
+        folderUploadReview = nil
+        folderSessionRevision &+= 1
+        if enabled { await folderSession?.leave()?.value }
         await disconnect(preservingDownloads: true, keepingKeys: true); routes = []; parkedRoutes = [:]
         if enabled {
             realMetadata = metadata
@@ -1625,6 +2101,7 @@ final class AppModel {
             service = connectionService
         }
         demo = enabled
+        if !enabled { folderSession?.setForeground(isForeground) }
         await loadOfflineLibrary()
         loadDownloads()
     }

@@ -3,8 +3,8 @@ import BackgroundTasks
 import RemoteFilesCore
 import UIKit
 
-/// What the coordinator asks of a queue that runs one SSH transfer at a time: the download queue, or the
-/// queue of uploads and copies between servers. Small files downloaded side by side count as one, by the first.
+/// What the coordinator asks of either transfer queue. Small files running side by side
+/// count as one transfer, identified by the first, until the last one finishes.
 @MainActor protocol BackgroundTransferQueue: AnyObject {
     var isForeground: Bool { get }
     var activeID: UUID? { get }
@@ -52,12 +52,22 @@ extension DownloadManager: BackgroundTransferQueue {
 
 extension TransferManager: BackgroundTransferQueue {
     func runningTransfer(_ id: UUID) -> BackgroundTransferProgress? {
-        guard let item = items.first(where: { $0.id == id }), item.state == .transferring else { return nil }
-        return .init(title: item.isCopy ? "Copying file" : "Uploading file", detail: item.progress.transferLabel(),
-                     completed: item.sentBytes, total: item.expectedBytes ?? max(item.sentBytes, 1),
-                     remaining: item.expectedBytes.map { $0 > item.sentBytes ? $0 - item.sentBytes : 0 })
+        let members = group(startedBy: id).filter { $0.state == .transferring || $0.state == .completed }
+        let running = members.filter { $0.state == .transferring }
+        guard let first = running.first else { return nil }
+        let title: String
+        if first.isCopy { title = running.count == 1 ? "Copying file" : "Copying \(running.count) files" }
+        else { title = running.count == 1 ? "Uploading file" : "Uploading \(running.count) files" }
+        // Include finished files so the rate doesn't start over as peers take their final names.
+        let sent = members.reduce(UInt64(0)) { $0 + $1.sentBytes }
+        let total = members.contains { $0.expectedBytes == nil } ? nil : members.reduce(UInt64(0)) { $0 + ($1.expectedBytes ?? 0) }
+        return .init(title: title, detail: DownloadProgress(receivedBytes: sent, totalBytes: total).transferLabel(),
+                     completed: sent, total: total ?? max(sent, 1), remaining: total.map { $0 > sent ? $0 - sent : 0 })
     }
-    func transferSucceeded(_ id: UUID) -> Bool { items.first { $0.id == id }?.state == .completed }
+    func transferSucceeded(_ id: UUID) -> Bool {
+        let kept = group(startedBy: id).filter { $0.state != .paused && $0.state != .cancelled }
+        return !kept.isEmpty && kept.allSatisfy { $0.state == .completed }
+    }
     var wording: (one: String, doing: String, all: String) { ("transfer", "transferring", "Transfers") }
 }
 
@@ -88,6 +98,8 @@ final class BackgroundDownloadCoordinator {
     private var backgroundTask: BGContinuedProcessingTask?
     private weak var queue: (any BackgroundTransferQueue)?
     private var shortTime: UIBackgroundTaskIdentifier?
+    // A row can run again under the same UUID, and iOS can recycle the short-time identifier.
+    private var shortTimeGeneration: UInt64 = 0
     private var slowWatch: Task<Void, Never>?
     var canContinue: Bool { backgroundTask != nil || shortTime != nil }
     /// Only a granted continued processing task survives when no real window remains open in the
@@ -129,7 +141,12 @@ final class BackgroundDownloadCoordinator {
             guard queue.isForeground, let id = queue.activeID, let running = queue.runningTransfer(id) else { return }
             transferID = id
             // Even an immediate request is asynchronous. Cover a lock before its launch handler runs.
-            let held = beginShortTime("RemoteFiles " + wording.one) { [weak self] in self?.shortTimeExpired(for: id) }
+            shortTimeGeneration &+= 1
+            let generation = shortTimeGeneration
+            let held = beginShortTime("RemoteFiles " + wording.one) { [weak self] in
+                guard self?.shortTimeGeneration == generation else { return }
+                self?.shortTimeExpired(for: id)
+            }
             if held != .invalid {
                 shortTime = held
                 status = "This \(wording.one) has a short time to finish in the background."

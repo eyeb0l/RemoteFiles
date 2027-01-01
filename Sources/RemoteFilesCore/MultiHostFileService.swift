@@ -15,7 +15,7 @@ public protocol HostSessionClosing: Sendable {
 /// connection replaces its own session and no other.
 public final class MultiHostFileService: RemoteFileService, ProgressiveFolderListing, FolderWalking, BackgroundFolderListing,
     ServerFolderSearching, RemoteFileSessionClosing, HostSessionClosing, OverlappedRemoteFileDownloading, HostKeyAttesting,
-    SnapshotBatchDownloading, BatchedTransferring, KeyExchangeReporting, RemoteFileManaging, RemoteFileEditing,
+    SnapshotBatchDownloading, OverlappedRemoteFileUploading, ManagedUploadCleaning, KeyExchangeReporting, RemoteFileManaging, RemoteFileEditing,
     @unchecked Sendable {
     private let make: @Sendable () -> SFTPRemoteFileService
     private let lock = NSLock()
@@ -28,6 +28,10 @@ public final class MultiHostFileService: RemoteFileService, ProgressiveFolderLis
     public convenience init(identityStore: IdentityStore, trustStore: HostTrustStore, metadataStore: MetadataStore) {
         self.init { SFTPRemoteFileService(identityStore: identityStore, trustStore: trustStore, metadataStore: metadataStore) }
     }
+
+    /// A folder has its own session and pins. It must never borrow the connection
+    /// another queue or window may already have authenticated.
+    func newFolderHost() -> SFTPRemoteFileService { make() }
 
     func host(_ profile: ConnectionProfile) -> SFTPRemoteFileService {
         lock.withLock {
@@ -82,6 +86,10 @@ public final class MultiHostFileService: RemoteFileService, ProgressiveFolderLis
     }
     func listDirectoryForWalk(profile: ConnectionProfile, path: String) async throws -> DirectorySnapshot {
         try await host(profile).listDirectoryForWalk(profile: profile, path: path)
+    }
+    func enumerateForTransfer(profile: ConnectionProfile, path: String, canonicalRoot: String,
+                              receive: @escaping @Sendable ([RemoteEntry]) async throws -> Void) async throws {
+        try await host(profile).enumerateForTransfer(profile: profile, path: path, canonicalRoot: canonicalRoot, receive: receive)
     }
     func resolvingLinks(in entries: [RemoteEntry], profile: ConnectionProfile) async throws -> [RemoteEntry] {
         try await host(profile).resolvingLinks(in: entries, profile: profile)
@@ -209,6 +217,8 @@ public final class MultiHostFileService: RemoteFileService, ProgressiveFolderLis
 
     // MARK: Uploads and copies
 
+    var supportsMultipleTransferHosts: Bool { true }
+
     public func uploadFile(profile: ConnectionProfile, request: UploadRequest, source: any TransferSource,
                            started: @escaping UploadStartHandler, progress: @escaping DownloadProgressHandler) async throws -> RemoteEntry {
         try await host(profile).uploadFile(profile: profile, request: request, source: source, started: started, progress: progress)
@@ -221,6 +231,17 @@ public final class MultiHostFileService: RemoteFileService, ProgressiveFolderLis
     }
     public func removePartialUpload(profile: ConnectionProfile, directory: String, partialName: String, restoring name: String?) async throws {
         try await host(profile).removePartialUpload(profile: profile, directory: directory, partialName: partialName, restoring: name)
+    }
+    func cleanUpUpload(profile: ConnectionProfile, directory: String, partialName: String, backupID: UUID?,
+                       restoring name: String?, action: UploadCleanup, onRestored: UploadRestored?) async throws {
+        let destination = host(profile)
+        var reader: SFTPRemoteFileService?
+        if case .verify(let check) = action, case .remote(let source, _, _) = check.source, source.id != profile.id {
+            let available = host(source)
+            if available !== destination { reader = available }
+        }
+        try await destination.cleanUpUpload(profile: profile, directory: directory, partialName: partialName, backupID: backupID,
+                                            restoring: name, action: action, reader: reader, onRestored: onRestored)
     }
     public func transferVersion(profile: ConnectionProfile, path: String, canonicalRoot: String) async throws -> TransferSourceVersion {
         try await host(profile).transferVersion(profile: profile, path: path, canonicalRoot: canonicalRoot)
