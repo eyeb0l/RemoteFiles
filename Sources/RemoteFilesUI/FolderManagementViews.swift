@@ -65,30 +65,87 @@ struct FileActivityBar: View {
 struct DeleteRequest: Identifiable {
     let id = UUID()
     let entries: [RemoteEntry]
+    let profile: ConnectionProfile
+    let folder: String
+
+    /// Check the original paths, including hidden rows. A link to a folder is still a link.
+    func matches(_ listing: FolderListing, on server: ConnectionProfile) -> Bool {
+        guard profile == server, RemotePathKey(folder) == RemotePathKey(listing.path), !entries.isEmpty else { return false }
+        if entries.count == 1 {
+            let path = RemotePathKey(entries[0].path)
+            return listing.rows.first { $0.pathKey == path }?.entry.kind == entries[0].kind
+        }
+        // One pass over the listing, with space only for the selection.
+        var remaining: [RemotePathKey: RemoteEntry.Kind] = [:]
+        for entry in entries { remaining[RemotePathKey(entry.path)] = entry.kind }
+        guard remaining.count == entries.count else { return false }
+        for row in listing.rows {
+            guard let kind = remaining.removeValue(forKey: row.pathKey) else { continue }
+            guard row.entry.kind == kind else { return false }
+            if remaining.isEmpty { return true }
+        }
+        return false
+    }
+
+    /// Bound the alert even at large text sizes. Keep both ends of the name separately from
+    /// the folder so a deep path never costs the filename its stem or extension.
+    private static let nameLimit = 26
+    private static let pathLimit = 52
+    private static func singleLine(_ value: String) -> String {
+        var result = String.UnicodeScalarView()
+        for scalar in RemotePath.displayName(value).unicodeScalars {
+            let unsafe = scalar.properties.generalCategory == .control || CharacterSet.newlines.contains(scalar)
+            result.append(unsafe ? "\u{FFFD}" : scalar)
+        }
+        return String(result)
+    }
+    private static func abbreviated(_ value: String, limit: Int) -> String {
+        let text = singleLine(value)
+        guard text.count > limit else { return text }
+        // Reserve a leading character and the ellipsis, then keep the longest compound
+        // extension that fits, even when it needs more than half of the available space.
+        var tail = (limit - 1) / 2
+        let ending = text.suffix(limit - 2)
+        if let dot = ending.firstIndex(of: "."), !ending[dot...].contains("/") {
+            tail = max(tail, ending[dot...].count)
+        }
+        return "\(text.prefix(limit - 1 - tail))…\(text.suffix(tail))"
+    }
     var title: String {
-        entries.count == 1 ? "Delete “\(RemotePath.displayName(entries[0].name))”?" : "Delete \(entries.count.formatted()) Items?"
+        entries.count == 1 ? "Delete “\(Self.abbreviated(entries[0].name, limit: Self.nameLimit))”?" : "Delete \(entries.count.formatted()) Items?"
+    }
+    private var location: String {
+        guard entries.count == 1 else { return Self.abbreviated(folder, limit: Self.pathLimit) }
+        let entry = entries[0]
+        let path = Self.singleLine(entry.path)
+        if path.count <= Self.pathLimit { return path }
+        let name = Self.abbreviated(entry.name, limit: Self.nameLimit)
+        let prefix = RemotePath.childPrefix(of: folder)
+        return Self.abbreviated(prefix, limit: Self.pathLimit - name.count) + name
     }
     var message: String {
-        let folders = entries.filter { $0.kind == .directory }.count
-        let links = entries.filter { $0.kind == .symlink }.count
-        var said: [String] = []
+        var scope: String
         if entries.count == 1 {
-            if folders == 1 { said.append("This folder and everything in it will be deleted from the server.") }
-            else if links == 1 { said.append("This deletes the link from the server, not what it leads to.") }
-            else { said.append("This file will be deleted from the server.") }
+            switch entries[0].kind {
+            case .directory: scope = "This folder and everything in it will be deleted."
+            case .symlink: scope = "Only this symbolic link will be deleted. Its target stays."
+            case .file, .other: scope = "This file will be deleted."
+            }
         } else {
-            said.append(folders > 0 ? "These items, and everything in the folders among them, will be deleted from the server."
-                        : "These items will be deleted from the server.")
-            if links > 0 { said.append("A link is deleted as a link: what it leads to stays.") }
+            let folders = entries.count { $0.kind == .directory }
+            scope = "\(entries.count.formatted()) items will be deleted"
+            if folders == 1 { scope += ", including 1 folder and everything in it" }
+            if folders > 1 { scope += ", including \(folders.formatted()) folders and everything in them" }
+            scope += "."
+            if entries.contains(where: { $0.kind == .symlink }) { scope += " Symbolic links aren’t followed." }
         }
-        said.append("This can’t be undone.")
-        return said.joined(separator: " ")
+        return "On “\(Self.singleLine(profile.name))”\n\(location)\n\n\(scope) This can’t be undone."
     }
     var confirm: String { entries.count == 1 ? "Delete" : "Delete \(entries.count.formatted()) Items" }
 }
 
 extension View {
-    func deleteConfirmation(_ request: Binding<DeleteRequest?>, delete: @escaping ([RemoteEntry]) -> Void) -> some View {
+    func deleteConfirmation(_ request: Binding<DeleteRequest?>, delete: @escaping (DeleteRequest) -> Void) -> some View {
         modifier(DeleteConfirmation(request: request, delete: delete))
     }
     func renamePrompt(_ entry: Binding<RemoteEntry?>, taken: @escaping (String) -> Bool, rename: @escaping (RemoteEntry, String) -> Void) -> some View {
@@ -96,23 +153,62 @@ extension View {
     }
 }
 
-/// An alert, not a sheet of actions: it is the same wherever Delete was chosen from, a row, a menu or the
-/// selection bar, and nothing about it can be taken back.
-private struct DeleteConfirmation: ViewModifier {
+/// The same question for a row, a menu or the selection bar.
+struct DeleteConfirmation: ViewModifier {
     @Binding var request: DeleteRequest?
-    let delete: ([RemoteEntry]) -> Void
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    let delete: (DeleteRequest) -> Void
     /// Kept while the alert closes, when the binding is already nil.
     @State private var shown: DeleteRequest?
+    @State private var confirmed: DeleteRequest?
     func body(content: Content) -> some View {
+        let target = request ?? shown
+        let large = dynamicTypeSize.isAccessibilitySize
         content
             .onChange(of: request?.id) { if let request { shown = request } }
-            .alert((request ?? shown)?.title ?? "", isPresented: Binding(get: { request != nil }, set: { if !$0 { request = nil } })) {
-                Button((request ?? shown)?.confirm ?? "Delete", role: .destructive) {
-                    if let entries = (request ?? shown)?.entries { delete(entries) }
+            .alert(target?.title ?? "", isPresented: Binding(get: { !large && request != nil }, set: { if !$0 { request = nil } })) {
+                Button(target?.confirm ?? "Delete", role: .destructive) {
+                    if let target { delete(target) }
                 }
                 .accessibilityIdentifier("confirm-delete")
                 Button("Cancel", role: .cancel) {}
-            } message: { Text((request ?? shown)?.message ?? "") }
+            } message: { Text(target?.message ?? "") }
+            // At the largest sizes even a short system alert scrolls Cancel out of view on
+            // a small phone. Let only the question scroll, keeping both answers in reach.
+            .sheet(item: Binding(get: { large ? request : nil }, set: { request = $0 }), onDismiss: {
+                // A refusal can present its own alert once the sheet has left the screen.
+                if let confirmed { self.confirmed = nil; delete(confirmed) }
+            }) { target in
+                Question(target: target, confirm: { confirmed = target; request = nil }, cancel: { request = nil })
+            }
+    }
+
+    struct Question: View {
+        let target: DeleteRequest
+        let confirm: () -> Void
+        let cancel: () -> Void
+
+        var body: some View {
+            VStack(spacing: 12) {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 16) {
+                        Text(target.title).font(.headline).accessibilityAddTraits(.isHeader)
+                        Text(target.message)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                Divider()
+                Button(role: .destructive) { confirm() } label: {
+                    Text("Delete").frame(maxWidth: .infinity, minHeight: 44).contentShape(Rectangle())
+                }
+                .accessibilityIdentifier("confirm-delete")
+                Button(role: .cancel) { cancel() } label: {
+                    Text("Cancel").frame(maxWidth: .infinity, minHeight: 44).contentShape(Rectangle())
+                }
+            }
+            .padding()
+            .coversKeyboardCommands()
+        }
     }
 }
 

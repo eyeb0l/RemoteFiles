@@ -838,25 +838,29 @@ struct FolderView: View {
     }
     /// One deletion runs at a time, and a second is turned away before it is confirmed, not after.
     private func askToDelete(_ entries: [RemoteEntry]) {
-        guard !entries.isEmpty else { return }
+        guard let listing, !entries.isEmpty else { return }
         guard model.files.deletion == nil else {
             model.files.failure = .init(title: "Still deleting", message: "Wait for the deletion under way to finish, or cancel it, then delete \(entries.count == 1 ? "this" : "these").")
             return
         }
         deleteRevision = selecting ? visibleRevision : nil
-        deleteRequest = DeleteRequest(entries: entries)
+        deleteRequest = DeleteRequest(entries: entries, profile: profile, folder: listing.path)
     }
     /// Starts the deletion and takes its rows off the screen at once. What the server refuses comes back
     /// when the folder is listed again at the end, with an explanation.
-    private func delete(_ entries: [RemoteEntry]) {
-        guard let listing, canManage, model.files.deletion == nil, !entries.isEmpty else { return }
+    private func delete(_ request: DeleteRequest) {
+        guard let listing, request.matches(listing, on: profile) else {
+            model.files.failure = .init(title: "Folder changed", message: "Review the folder and try again.")
+            return
+        }
+        guard canManage, model.files.deletion == nil else { return }
         if let deleteRevision {
             guard selecting, ready, deleteRevision == visibleRevision else {
                 model.files.failure = .init(title: "Selection changed", message: "Review the current selection and try again.")
                 return
             }
         }
-        model.deleteItems(entries, in: listing.path, profile: profile)
+        model.deleteItems(request.entries, in: listing.path, profile: profile)
         guard let pending = model.files.deletion, pending.connectionID == profile.id else { return }
         let remaining = listing.removing(pending.paths)
         self.listing = remaining
