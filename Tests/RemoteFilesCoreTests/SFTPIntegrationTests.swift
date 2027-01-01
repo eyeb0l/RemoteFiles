@@ -1861,6 +1861,43 @@ final class SFTPIntegrationTests: XCTestCase {
         let measured = await service.metrics(); XCTAssertEqual(measured.connections, 0)
     }
 
+    #if os(macOS)
+    func testPEMImportsExportAndAuthenticateWithOpenSSH() async throws {
+        let fixture = try OpenSSHFixture()
+        let folder = URL(fileURLWithPath: fixture.directory).appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let file = folder.appendingPathComponent("export")
+        for key in try PEMFixture.all(in: folder) {
+            let stores = try OpenSSHStores(fixture: fixture)
+            let identity = try await stores.identity.importKey(name: key.name, openSSH: key.text)
+            XCTAssertFalse(identity.requiresPassphrase)
+            XCTAssertEqual(identity.publicKey, key.publicKey, key.name)
+            let exported = try await stores.identity.exportOpenSSH(identity)
+            XCTAssertTrue(exported.starts(with: "-----BEGIN OPENSSH PRIVATE KEY-----".utf8))
+            try exported.write(to: file)
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+            let publicKey = try GeneratedKey.keygen(["-y", "-f", file.path]).trimmingCharacters(in: .whitespacesAndNewlines)
+            XCTAssertEqual(publicKey, key.publicKey, key.name)
+            let fingerprint = try GeneratedKey.keygen(["-lf", file.path, "-E", "sha256"]).split(separator: " ")
+            XCTAssertEqual(try XCTUnwrap(fingerprint.dropFirst().first).description, identity.fingerprint, key.name)
+
+            try fixture.authorize(key.publicKey)
+            let profile = try await stores.profile(identity: identity)
+            try await stores.trustFixtureHost()
+            let service = stores.service()
+            addTeardownBlock { await service.disconnect() }
+            do {
+                let bytes = try await service.readFile(profile: profile, path: fixture.files + "/report.md", limit: 4096)
+                XCTAssertTrue(String(decoding: bytes, as: UTF8.self).contains("Fixture report"), key.name)
+            } catch {
+                XCTFail("\(key.name): \(error)")
+            }
+            await service.disconnect()
+        }
+    }
+    #endif
+
     func testRSAAndECDSAAuthenticateAndReadUsingOpenSSH() async throws {
         let fixture = try OpenSSHFixture()
         for spec in ["rsa-2048", "ecdsa-256", "ecdsa-384", "ecdsa-521"] {

@@ -191,13 +191,18 @@ It also refuses a cipher named without a key derivation, which had AES read its 
 from empty arrays, and an empty passphrase, whose bytes were force-unwrapped as a pointer that empty data need not have. The
 app's own container check already rejects both before the parser sees them.
 
-`OpenSSH.KDF` accepts 1 to 32 bcrypt rounds where upstream accepts 0 to 31. OpenSSH 10.6 encrypts a
-new key with 32 rounds by default, and upstream's bound, a limit on work rather than on what
-`bcrypt-kdf.c` can compute, refused it. That file, Citadel's copy of OpenBSD's `bcrypt_pbkdf`, takes any
-count of one or more and repeats its inner loop that many times, so 32 needs no change to it. Zero rounds,
-which it answers with an error and random output, are now refused by the parser before it is called.
-The app's container check applies the same 1 to 32. `BcryptRoundLimitTests` covers 0, 1, 31, 32, 33 and
-far larger counts against both layers, both AES-CTR modes, and files `ssh-keygen` wrote with its default.
+`OpenSSH.KDF` accepts 1 to 128 bcrypt rounds where upstream accepts 0 to 31. This accommodates
+OpenSSH 10.6's default of 32 and keys made with `-a 64` and `-a 100`. Both the app and Citadel
+reject zero, counts above 128, empty salts and trailing options before calling the unchanged
+`bcrypt_pbkdf`. `BcryptRoundLimitTests` covers both layers, both AES-CTR modes and the installed
+`ssh-keygen` default.
+
+`OpenSSHKey.swift` also converts unencrypted PKCS#8, PKCS#1 and SEC1 keys with BoringSSL's
+borrowing DER cursors and the existing wiped OpenSSH writer. RSA uses BoringSSL's two-prime
+private-key validation before reordering its integers for SSH. Swift Crypto derives Ed25519
+and NIST EC public keys. BoringSSL matches named and explicit EC parameters against built-in
+curves. For LibreSSL files that omit leading zero bytes, Citadel restores the scalar to the curve
+width in wiped memory. RemoteFiles parses the converted file again before saving it.
 
 `SSHAuthenticationMethod.rsaSHA2` offers SHA-512 then SHA-256, never SHA-1.
 Citadel's older RSA implementation, which signs with SHA-1, is not vendored.
