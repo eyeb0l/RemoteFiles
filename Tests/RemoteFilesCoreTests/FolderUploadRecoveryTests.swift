@@ -1713,14 +1713,14 @@ extension FolderUploadRecoveryTests {
         XCTAssertEqual(window.next(many).count, 1)
         window.finished(files: 0, checks: 0, bytes: 0, in: .zero)
         XCTAssertEqual(window.width, 1, "Checks cut short prove nothing")
-        for width in [2, 4, 8, 16, 32, 32] {
+        for width in [2, 4, 8, 16, 16] {
             window.finished(files: window.width, checks: window.width, bytes: 0, in: .milliseconds(300))
             XCTAssertEqual(window.next(many).count, width)
         }
         window.finished(files: 1, checks: 1, bytes: 0, in: .milliseconds(1))
-        XCTAssertEqual(window.width, 32, "A short last group is no reason to narrow")
-        // 32 together that took as long as 32 in turn.
-        window.finished(files: 32, checks: 32, bytes: 0, in: .seconds(32))
+        XCTAssertEqual(window.width, 16, "A short last group is no reason to narrow")
+        // 16 together that took as long as 16 in turn.
+        window.finished(files: 16, checks: 16, bytes: 0, in: .seconds(16))
         XCTAssertEqual(window.width, 8)
         window.finished(files: 8, checks: 8, bytes: 0, in: .seconds(8))
         XCTAssertEqual(window.width, 8)
@@ -1729,9 +1729,9 @@ extension FolderUploadRecoveryTests {
 
         window = FolderReviewWindow(removing: false)
         for _ in 0..<5 { window.finished(files: window.width, checks: window.width, bytes: 0, in: .zero) }
-        window.refused(32)
-        window.finished(files: 16, checks: 16, bytes: 0, in: .zero)
-        XCTAssertEqual(window.width, 16, "A server that refused more must not be asked again")
+        window.refused(16)
+        window.finished(files: 8, checks: 8, bytes: 0, in: .zero)
+        XCTAssertEqual(window.width, 8, "A server that refused more must not be asked again")
 
         // The five seconds a cancelled REMOVE has to settle must cover them all.
         window = FolderReviewWindow(removing: true)
@@ -1748,14 +1748,14 @@ extension FolderUploadRecoveryTests {
         XCTAssertEqual(together([start - 1, 1, 0, 1]), 3)
         XCTAssertEqual(together([start + 1, 0]), 1)
         XCTAssertEqual(together([0, start + 1]), 1)
-        window.finished(files: 32, checks: 32, bytes: start / 2 - 1, in: .seconds(1))
+        window.finished(files: 16, checks: 16, bytes: start / 2 - 1, in: .seconds(1))
         XCTAssertEqual(together([start, 1]), 1, "Fewer bytes than half prove nothing about more")
         for _ in 0..<6 {
-            window.finished(files: 32, checks: 32, bytes: most, in: .seconds(1))
+            window.finished(files: 16, checks: 16, bytes: most, in: .seconds(1))
         }
         XCTAssertEqual(together([most, 1]), 1)
         XCTAssertEqual(together([most - 1, 1, 1]), 2)
-        window.finished(files: 32, checks: 32, bytes: most, in: .seconds(11))
+        window.finished(files: 16, checks: 16, bytes: most, in: .seconds(11))
         widen()
         XCTAssertEqual(together([most / 2, 1]), 1)
         XCTAssertEqual(together([most / 2 - 1, 1, 1]), 2)
@@ -1791,6 +1791,11 @@ extension FolderUploadRecoveryTests {
         for quick in 1...3 {
             let wait = longestWait(Array(repeating: 3, count: 33)) { index, _ in index < quick ? .milliseconds(5) : .seconds(2) }
             XCTAssertLessThan(wait, .seconds(25), "After \(quick) quick files")
+        }
+        // The widest group can be the first to meet a server that has turned slow.
+        for quick in [31, 32, 63, 96] {
+            let wait = longestWait(Array(repeating: 3, count: quick + 64)) { index, _ in index < quick ? .milliseconds(5) : .seconds(2) }
+            XCTAssertLessThan(wait, .seconds(35), "After \(quick) quick files")
         }
     }
 
@@ -1924,14 +1929,14 @@ extension FolderUploadRecoveryTests {
         return SerialServer(port: port, directory: directory)
     }
 
-    func testReviewComparesSmallFilesTogetherButNeverMoreThan32() async throws {
+    func testReviewComparesSmallFilesTogetherButNeverMoreThan16() async throws {
         let server = try await startSerialServer(delaying: .open, by: 0.002)
         let fixture = try await fixture(port: server.port), (members, expected) = try cohort(128, in: fixture)
         let result = try await fixture.reconcile(members)
         XCTAssertEqual(result, expected)
         let most = try server.mostHandles()
         XCTAssertGreaterThan(most, 4)
-        XCTAssertLessThanOrEqual(most, 32)
+        XCTAssertLessThanOrEqual(most, 16)
     }
 
     func testReviewKeepsFilesReadTogetherWithinOneMebibyte() async throws {

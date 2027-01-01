@@ -16,7 +16,10 @@ enum FolderPublicationResult: Equatable, Sendable {
 /// files checked earlier can have been far cheaper.
 struct FolderReviewWindow {
     private(set) var width = 1
-    private var most = 32
+    /// A server can turn slow just as the widest group starts. At two seconds
+    /// for each OPEN the last of 16 waits for 32 seconds, but the last of 32
+    /// would wait for over 60.
+    private var most = 16
     private var bytes: UInt64
     private let requests: Int
 
