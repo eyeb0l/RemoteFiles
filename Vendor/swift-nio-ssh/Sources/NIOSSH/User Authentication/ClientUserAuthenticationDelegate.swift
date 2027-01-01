@@ -35,4 +35,22 @@ public protocol NIOSSHClientUserAuthenticationDelegate {
     ///     - availableMethods: The authentication methods the server is willing to accept.
     ///     - nextChallengePromise: An `EventLoopPromise` to be fulfilled with the next authentication offer.
     func nextAuthenticationType(availableMethods: NIOSSHAvailableUserAuthenticationMethods, nextChallengePromise: EventLoopPromise<NIOSSHUserAuthenticationOffer?>)
+
+    func nextAuthenticationType(availableMethods: NIOSSHAvailableUserAuthenticationMethods, partialSuccess: Bool,
+                                nextChallengePromise: EventLoopPromise<NIOSSHUserAuthenticationOffer?>)
+    var acceptsAuthenticationSuccess: Bool { get }
+    func respond(to challenge: NIOSSHKeyboardChallenge, promise: EventLoopPromise<[String]>)
+}
+
+public extension NIOSSHClientUserAuthenticationDelegate {
+    var acceptsAuthenticationSuccess: Bool { true }
+
+    func nextAuthenticationType(availableMethods: NIOSSHAvailableUserAuthenticationMethods, partialSuccess: Bool,
+                                nextChallengePromise: EventLoopPromise<NIOSSHUserAuthenticationOffer?>) {
+        nextAuthenticationType(availableMethods: availableMethods, nextChallengePromise: nextChallengePromise)
+    }
+
+    func respond(to challenge: NIOSSHKeyboardChallenge, promise: EventLoopPromise<[String]>) {
+        promise.fail(NIOSSHError.invalidSSHMessage(reason: "Unexpected keyboard challenge"))
+    }
 }

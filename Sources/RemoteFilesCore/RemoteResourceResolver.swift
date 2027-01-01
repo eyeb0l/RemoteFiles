@@ -419,7 +419,7 @@ public actor RemoteResourceResolver: RemoteResourceResolving {
     private func cacheKey(path: String, document: RemoteDocumentLocation) throws -> String {
         let profile = document.profile
         let endpoint = HostEndpoint(host: profile.host, port: profile.port)
-        var fields = [endpoint.host, String(endpoint.port), profile.username, profile.identityID.uuidString,
+        var fields = [endpoint.host, String(endpoint.port), profile.username, profile.authenticationScope,
                       document.resourceRoot, path]
         if let root = document.canonicalRoot { fields += ["canonical-search-root", root] }
         // A private hostname can identify different filesystems through different bastions.

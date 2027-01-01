@@ -14,6 +14,7 @@ import NIOSSH
 public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, ProgressiveFolderListing, FolderWalking, BackgroundFolderListing, ServerFolderSearching, RemoteFileSessionClosing, HostKeyAttesting,
     SnapshotBatchDownloading, OverlappedRemoteFileDownloading {
     private let identityStore: IdentityStore
+    private let credentials: SSHSessionCredentials
     private let trustStore: HostTrustStore
     private let metadataStore: MetadataStore
     private let timeoutSeconds: UInt64
@@ -36,7 +37,9 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
     private var transferWindowFloor = transferReadWindow
 
     public init(identityStore: IdentityStore, trustStore: HostTrustStore,
-                metadataStore: MetadataStore, timeoutSeconds: UInt64 = 15) {
+                metadataStore: MetadataStore, timeoutSeconds: UInt64 = 15,
+                credentials: SSHSessionCredentials = .init()) {
+        self.credentials = credentials
         self.identityStore = identityStore
         self.trustStore = trustStore
         self.metadataStore = metadataStore
@@ -857,6 +860,7 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
     }
 
     public func disconnect() async {
+        credentials.clear()
         closeTransport()
         await identityStore.clearSession()
     }
@@ -899,7 +903,11 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
         let destinationKey = VerifiedHostKey(), jumpHostKey = profile.jumpHost == nil ? nil : VerifiedHostKey()
         let destinationExchange = AgreedKeyExchange(), jumpExchange = profile.jumpHost == nil ? nil : AgreedKeyExchange()
         let arrivals = ConnectionArrivals()
+        let credentials = self.credentials
+        let login = credentials.begin(profile.id)
         let connecting = Task<LiveSession, Error> {
+            var accepted = false
+            defer { credentials.finish(login, success: accepted) }
             // Unlock both keys before opening sockets. Each error carries the identity needing UI.
             func key(_ id: UUID) async throws -> IdentityPrivateKey {
                 let metadata = try await metadataStore.identity(id: id)
@@ -908,16 +916,37 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
             }
             let jumpKey: IdentityPrivateKey?
             if let hop = profile.jumpHost { jumpKey = try await key(hop.identityID) } else { jumpKey = nil }
-            let privateKey = try await key(profile.identityID)
-            return try await Self.deadline(seconds: timeout, close: { control.close() }) {
-                func settings(host: String, port: Int, username: String, key: IdentityPrivateKey, trusted: HostEndpoint,
+            let privateKey: IdentityPrivateKey?
+            if let id = profile.identityID { privateKey = try await key(id) } else { privateKey = nil }
+            let session = try await Self.deadline(seconds: timeout, inputTime: { credentials.inputTime(login) }, close: { control.close() }) {
+                func settings(host: String, port: Int, username: String, key: IdentityPrivateKey?, trusted: HostEndpoint,
                               verified: VerifiedHostKey?, exchange: AgreedKeyExchange?) -> SSHClientSettings {
+                    @Sendable func answer(_ challenge: NIOSSHKeyboardChallenge?) async throws -> [String] {
+                        guard !control.isCancelled, let hostKey = verified?.value else { throw CancellationError() }
+                        if profile.requiresPostQuantumKeyExchange, exchange?.value.map(KeyExchangeAlgorithm.isPostQuantum) != true {
+                            throw RemoteFileError.securityFailure(Self.noPostQuantumKeyExchange(jumpHost: profile.jumpHost != nil))
+                        }
+                        let request = SSHSignInPrompt(profile: profile, endpoint: trusted, username: username, challenge: challenge)
+                        let keys = ServerHostKeys(destination: hostKey, jumpHost: jumpHostKey?.value)
+                        let answers = try await credentials.answer(request, attempt: login, keys: keys)
+                        guard !control.isCancelled, verified?.value == hostKey else { throw CancellationError() }
+                        return answers
+                    }
                     var value = SSHClientSettings(
                         host: host, port: port,
-                        authenticationMethod: { key.authentication(username: username) },
+                        authenticationMethod: {
+                            if let key {
+                                return key.authentication(username: username).withSecondFactor(username: username) { try await answer($0) }
+                            }
+                            if profile.authMethod == .password {
+                                return .sessionPassword(username: username, password: { try await answer(nil)[0] }) { try await answer($0) }
+                            }
+                            return .keyboardInteractive(username: username) { try await answer($0) }
+                        },
                         hostKeyValidator: .custom(TrustValidator(store: trustStore, endpoint: trusted, verified: verified))
                     )
                     value.connectTimeout = .seconds(Int64(timeout))
+                    value.loginTimeout = .seconds(Int64(timeout) + 120)
                     // NIOSSH also uses this as its receive window, which has to hold a full transfer window.
                     value.protocolOptions = [.maximumPacketSize(1 << 23)]
                     value.onChannelCreated = { control.install($0) }
@@ -959,6 +988,9 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
                     throw error
                 }
             }
+            try Task.checkCancellation()
+            accepted = true
+            return session
         }
 
         let attempt = ConnectionAttempt(profile: profile, control: control, connecting: connecting, arrivals: arrivals, replacing: silent)
@@ -1710,6 +1742,10 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
             return RemoteFileError.operationFailed("The server doesn’t support the required SFTP version.")
         case is SFTPError:
             return RemoteFileError.operationFailed("The server sent an invalid SFTP response.")
+        case SessionAuthenticationError.passwordUnavailable:
+            return RemoteFileError.securityFailure("This server does not offer password or keyboard-interactive sign-in. Choose SSH Key or contact the server administrator.")
+        case SessionAuthenticationError.interactiveUnavailable:
+            return RemoteFileError.securityFailure("This server does not offer keyboard-interactive sign-in. Check the authentication method.")
         case is AuthenticationFailed, CitadelError.unauthorized, is SSHClientError:
             return RemoteFileError.authenticationFailed
         case CitadelError.unsupported, CitadelError.commandOutputTooLarge:
@@ -1845,7 +1881,7 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
         }
     }
 
-    nonisolated static func deadline<T: Sendable>(seconds: UInt64,
+    nonisolated static func deadline<T: Sendable>(seconds: UInt64, inputTime: @escaping @Sendable () -> Duration = { .zero },
                                                          close: @escaping @Sendable () -> Void,
                                                          operation: @escaping @Sendable () async throws -> T) async throws -> T {
         let deadline = LockedFlag()
@@ -1854,7 +1890,12 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
                 return try await withThrowingTaskGroup(of: T.self) { group in
                     group.addTask { try await operation() }
                     group.addTask {
-                        try await Task.sleep(nanoseconds: seconds * 1_000_000_000)
+                        let limit = ContinuousClock.now + .seconds(Int64(seconds))
+                        var next = limit
+                        repeat {
+                            try await Task.sleep(until: next, clock: .continuous)
+                            next = limit + inputTime()
+                        } while next > .now
                         deadline.set()
                         close()
                         throw RemoteFileError.timedOut
@@ -3358,6 +3399,144 @@ enum BoundedPreviewReader {
                     consumed += buffer.readableBytes
                 }
             }
+        }
+    }
+}
+
+/// Only display data crosses into the presentation layer. Neither prompts nor
+/// answers are part of a connection profile, a transfer record or a diagnostic.
+public struct SSHSignInPrompt: Identifiable, Sendable {
+    public struct Field: Sendable {
+        public let label: String
+        public let echo: Bool
+    }
+    public let id = UUID()
+    public let profile: ConnectionProfile
+    public let endpoint: HostEndpoint
+    public let username: String
+    public let isJumpHost: Bool
+    public let isPassword: Bool
+    public let name: String
+    public let instruction: String
+    public let fields: [Field]
+
+    init(profile: ConnectionProfile, endpoint: HostEndpoint, username: String, challenge: NIOSSHKeyboardChallenge?) {
+        self.profile = profile
+        self.endpoint = endpoint
+        self.username = Self.safe(username)
+        isJumpHost = endpoint == HostEndpoint.jumpHost(of: profile)
+        isPassword = challenge == nil
+        name = Self.safe(challenge?.name ?? "")
+        instruction = Self.safe(challenge?.instruction ?? "")
+        fields = challenge?.prompts.map { Field(label: Self.safe($0.text), echo: $0.echo) }
+            ?? [Field(label: "Account password", echo: false)]
+    }
+
+    private static func safe(_ value: String) -> String {
+        var result = String.UnicodeScalarView()
+        for scalar in value.unicodeScalars.prefix(512) {
+            switch scalar.properties.generalCategory {
+            case .control, .format, .lineSeparator, .paragraphSeparator: result.append("�")
+            default: result.append(scalar)
+            }
+        }
+        if value.unicodeScalars.count > 512 { result.append("…") }
+        return String(result)
+    }
+}
+
+/// One foreground window shares accepted passwords across browsing, downloads and transfers.
+/// A password is checked out to just one login at a time and returned only on success.
+/// Clearing also invalidates late UI answers and late authentication successes.
+public final class SSHSessionCredentials: @unchecked Sendable {
+    public typealias Prompt = @Sendable (SSHSignInPrompt) async throws -> [String]
+    private let prompt: Prompt
+    private let lock = NSLock()
+    private struct Password {
+        let profile: ConnectionProfile
+        let keys: ServerHostKeys
+        let value: String
+    }
+    private struct Pending {
+        let connection: UUID
+        var task: Task<[String], Error>?
+        var password: Password?
+        var started: ContinuousClock.Instant?
+        var elapsed = Duration.zero
+    }
+    private var attempts: [UUID: Pending] = [:]
+    private var passwords: [UUID: Password] = [:]
+
+    public init(prompt: @escaping Prompt = { _ in throw RemoteFileError.authenticationFailed }) {
+        self.prompt = prompt
+    }
+
+    public func clear(connection: UUID? = nil) {
+        let tasks = lock.withLock {
+            if let connection { passwords[connection] = nil } else { passwords.removeAll() }
+            let ids = attempts.keys.filter { connection == nil || attempts[$0]?.connection == connection }
+            return ids.compactMap { attempts.removeValue(forKey: $0)?.task }
+        }
+        for task in tasks { task.cancel() }
+    }
+
+    func begin(_ connection: UUID) -> UUID {
+        let id = UUID()
+        lock.withLock { attempts[id] = Pending(connection: connection) }
+        return id
+    }
+
+    func finish(_ id: UUID, success: Bool) {
+        let task = lock.withLock { () -> Task<[String], Error>? in
+            guard let pending = attempts.removeValue(forKey: id) else { return nil }
+            if !success { passwords[pending.connection] = nil }
+            else if let password = pending.password { passwords[pending.connection] = password }
+            return pending.task
+        }
+        task?.cancel()
+    }
+
+    /// Count only time actually spent waiting for input, up to two minutes in total.
+    func inputTime(_ id: UUID) -> Duration {
+        lock.withLock {
+            guard let pending = attempts[id] else { return .zero }
+            return min(.seconds(120), pending.elapsed + (pending.started?.duration(to: .now) ?? .zero))
+        }
+    }
+
+    func answer(_ request: SSHSignInPrompt, attempt: UUID, keys: ServerHostKeys?) async throws -> [String] {
+        let task: Task<[String], Error> = try lock.withLock {
+            guard var pending = attempts[attempt], pending.connection == request.profile.id,
+                  pending.task == nil else { throw CancellationError() }
+            if request.isPassword, let saved = passwords.removeValue(forKey: pending.connection),
+               saved.profile == request.profile, saved.keys == keys {
+                pending.password = saved
+                attempts[attempt] = pending
+                return Task { [saved.value] }
+            }
+            let task = Task { [prompt] in
+                try Task.checkCancellation()
+                return try await prompt(request)
+            }
+            pending.task = task
+            pending.started = .now
+            attempts[attempt] = pending
+            return task
+        }
+        let result = try await task.value
+        return try lock.withLock {
+            guard var pending = attempts[attempt] else { throw CancellationError() }
+            guard result.count == request.fields.count, result.allSatisfy({ $0.utf8.count <= 2048 }) else {
+                throw RemoteFileError.authenticationFailed
+            }
+            if request.isPassword, let keys {
+                pending.password = Password(profile: request.profile, keys: keys, value: result[0])
+            }
+            pending.task = nil
+            pending.elapsed += pending.started?.duration(to: .now) ?? .zero
+            pending.started = nil
+            attempts[attempt] = pending
+            return result
         }
     }
 }

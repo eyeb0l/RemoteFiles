@@ -92,7 +92,7 @@ final class SFTPErrorTests: XCTestCase {
     func testMissingSavedIdentityNeverPermitsCachedPlayback() async throws {
         let library = try MetadataStore(fileURL: temporaryURL())
         do {
-            _ = try await library.identity(id: profile.identityID)
+            _ = try await library.identity(id: try XCTUnwrap(profile.identityID))
             XCTFail("A deleted identity cannot be used")
         } catch RemoteFileError.securityFailure(let message) {
             XCTAssertFalse(SFTPRemoteFileService.isTransportFailure(RemoteFileError.securityFailure(message)))

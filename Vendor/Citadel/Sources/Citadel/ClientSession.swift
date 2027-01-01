@@ -70,6 +70,8 @@ public struct SSHClientSettings: Sendable {
     public var protocolOptions: Set<SSHProtocolOption> = []
     public var group: EventLoopGroup = MultiThreadedEventLoopGroup.singleton
     public var connectTimeout: TimeAmount = .seconds(30)
+    /// A client showing challenges may allow extra time for the user's answers.
+    public var loginTimeout: TimeAmount?
     /// Called on the event loop as soon as the socket exists, before SSH negotiation.
     /// RemoteFiles uses this to close the underlying socket on cancellation.
     public var onChannelCreated: (@Sendable (Channel) -> Void)?
@@ -109,7 +111,7 @@ final class SSHClientSession: Sendable {
     ) -> EventLoopFuture<Void> {
         let handshakeHandler = ClientHandshakeHandler(
             eventLoop: channel.eventLoop,
-            loginTimeout: settings.connectTimeout
+            loginTimeout: settings.loginTimeout ?? settings.connectTimeout
         )
         var clientConfiguration = SSHClientConfiguration(
             userAuthDelegate: settings.authenticationMethod(),

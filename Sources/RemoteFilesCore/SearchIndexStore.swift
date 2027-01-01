@@ -446,12 +446,12 @@ public actor SearchIndexStore {
     static func key(profile: ConnectionProfile, root: String) throws -> String {
         struct Hop: Encodable { let host: String, port: Int, username: String, identityID: UUID }
         struct Profile: Encodable {
-            let id: UUID, name: String, host: String, port: Int, username: String, identityID: UUID
+            let id: UUID, name: String, host: String, port: Int, username: String, identityID: String
             let jumpHost: Hop?, startingDirectory: String, usesTailscale: Bool, requiresPostQuantumKeyExchange: Bool
         }
         struct Identity: Encodable { let profile: Profile; let root: String }
         let fields = Profile(id: profile.id, name: profile.name, host: profile.host, port: profile.port, username: profile.username,
-                             identityID: profile.identityID,
+                             identityID: profile.authenticationScope,
                              jumpHost: profile.jumpHost.map { Hop(host: $0.host, port: $0.port, username: $0.username, identityID: $0.identityID) },
                              startingDirectory: profile.startingDirectory, usesTailscale: profile.usesTailscale,
                              requiresPostQuantumKeyExchange: profile.requiresPostQuantumKeyExchange)

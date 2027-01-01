@@ -1,12 +1,19 @@
 import Foundation
 
+public enum ConnectionAuthMethod: String, Codable, Hashable, Sendable {
+    case sshKey, password, keyboardInteractive
+}
+
 public struct ConnectionProfile: Identifiable, Codable, Hashable, Sendable {
     public var id: UUID
     public var name: String
     public var host: String
     public var port: Int
     public var username: String
-    public var identityID: UUID
+    public var authMethod: ConnectionAuthMethod
+    public var identityID: UUID?
+    /// Preserve existing key-based cache and offline route names.
+    var authenticationScope: String { identityID?.uuidString ?? authMethod.rawValue }
     public var jumpHost: JumpHost?
     public var startingDirectory: String
     /// No longer shown, and never changed how a connection is routed. Kept so that saved profiles keep decoding.
@@ -15,10 +22,11 @@ public struct ConnectionProfile: Identifiable, Codable, Hashable, Sendable {
     /// server that has none. Absent from connections saved before the option existed.
     public var requiresPostQuantumKeyExchange: Bool
     public init(id: UUID = UUID(), name: String, host: String, port: Int = 22, username: String,
-                identityID: UUID, startingDirectory: String = ".", usesTailscale: Bool = false, jumpHost: JumpHost? = nil,
+                identityID: UUID? = nil, authMethod: ConnectionAuthMethod = .sshKey, startingDirectory: String = ".", usesTailscale: Bool = false, jumpHost: JumpHost? = nil,
                 requiresPostQuantumKeyExchange: Bool = false) {
         self.id = id; self.name = name; self.host = host; self.port = port
-        self.username = username; self.identityID = identityID
+        self.username = username; self.authMethod = authMethod
+        self.identityID = authMethod == .sshKey ? identityID : nil
         self.startingDirectory = startingDirectory.isEmpty ? "." : startingDirectory
         self.usesTailscale = usesTailscale
         self.jumpHost = jumpHost
@@ -32,7 +40,8 @@ public struct ConnectionProfile: Identifiable, Codable, Hashable, Sendable {
         host = try values.decode(String.self, forKey: .host)
         port = try values.decode(Int.self, forKey: .port)
         username = try values.decode(String.self, forKey: .username)
-        identityID = try values.decode(UUID.self, forKey: .identityID)
+        authMethod = try values.decodeIfPresent(ConnectionAuthMethod.self, forKey: .authMethod) ?? .sshKey
+        identityID = authMethod == .sshKey ? try values.decode(UUID.self, forKey: .identityID) : nil
         jumpHost = try values.decodeIfPresent(JumpHost.self, forKey: .jumpHost)
         startingDirectory = try values.decode(String.self, forKey: .startingDirectory)
         usesTailscale = try values.decode(Bool.self, forKey: .usesTailscale)
@@ -53,9 +62,10 @@ public struct JumpHost: Codable, Hashable, Sendable {
 }
 
 public extension ConnectionProfile {
-    var identityIDs: Set<UUID> { Set([identityID] + (jumpHost.map { [$0.identityID] } ?? [])) }
+    var identityIDs: Set<UUID> { Set([identityID, jumpHost?.identityID].compactMap { $0 }) }
     /// Checked for profiles loaded from disk as well as those typed in the editor.
     var hasValidSSHEndpoints: Bool {
+        (authMethod == .sshKey) == (identityID != nil) &&
         Self.validEndpoint(host: host, port: port, username: username) &&
         (jumpHost.map { Self.validEndpoint(host: $0.host, port: $0.port, username: $0.username) } ?? true)
     }
@@ -354,7 +364,7 @@ public enum RemoteFileError: LocalizedError, Sendable {
         case .tooLarge(let limit): return "Too Large to Preview. The limit is \(ByteCountFormatter.string(fromByteCount: Int64(limit), countStyle: .file))."
         case .unavailable(let message), .operationFailed(let message), .securityFailure(let message): return message
         case .notFound: return "This file or folder no longer exists at that path. Refresh the folder and try again."
-        case .authenticationFailed: return "SSH authentication failed. Check the account and its public key on the server."
+        case .authenticationFailed: return "SSH authentication failed. Check the account and sign-in details, then try again."
         case .permissionDenied: return "Permission denied. This account cannot read that location on the server."
         case .connectionEnded: return "The SSH connection ended. Refresh to reconnect."
         case .timedOut: return "The connection timed out. Check the address, server availability, network permissions, and Tailscale connection if used."

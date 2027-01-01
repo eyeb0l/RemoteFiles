@@ -27,7 +27,7 @@ final class StateAndPersistenceTests: XCTestCase {
         let connection = profile()
         var value = AppMetadata()
         value.connections = [connection]
-        value.identities = [.init(id: connection.identityID, name: "Fixture public identity", publicKey: "ssh-ed25519 fixture-public-key",
+        value.identities = [.init(id: try XCTUnwrap(connection.identityID), name: "Fixture public identity", publicKey: "ssh-ed25519 fixture-public-key",
                                   fingerprint: "SHA256:fixture-public-fingerprint", requiresPassphrase: true, keychainReference: "fixture-reference")]
         value.favourites = [.init(connectionID: connection.id, path: "/Approved fixtures/東京", name: "Reports", visitedAt: Date(timeIntervalSince1970: 1_700_000_000))]
         value.recents = [.init(connectionID: connection.id, path: "/Approved fixtures/東京/Weekly review.md", name: "Weekly review.md", visitedAt: Date(timeIntervalSince1970: 1_700_000_123))]
@@ -40,7 +40,7 @@ final class StateAndPersistenceTests: XCTestCase {
         XCTAssertEqual(restored.identities, value.identities)
         XCTAssertEqual(restored.favourites, value.favourites)
         XCTAssertEqual(restored.recents, value.recents)
-        let identity = try await relaunched.identity(id: connection.identityID)
+        let identity = try await relaunched.identity(id: try XCTUnwrap(connection.identityID))
         XCTAssertEqual(identity.keychainReference, "fixture-reference")
         let json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
         XCTAssertEqual(Set(json.keys), ["version", "connections", "identities", "favourites", "recents"])

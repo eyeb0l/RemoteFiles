@@ -5,6 +5,65 @@ import NIOEmbedded
 @testable import NIOSSH
 import XCTest
 
+final class KeyboardInteractiveWireTests: XCTestCase {
+    func testWireRoundTrips() throws {
+        func check(_ message: SSHMessage, id: UInt8) throws -> ByteBuffer {
+            var buffer = ByteBuffer()
+            buffer.writeSSHMessage(message)
+            let original = buffer
+            XCTAssertEqual(buffer.getInteger(at: 0, as: UInt8.self), id)
+            XCTAssertEqual(try buffer.readSSHMessage(), message)
+            XCTAssertEqual(buffer.readableBytes, 0)
+            return original
+        }
+        let request = try check(.userAuthRequest(.init(username: "reader", service: "ssh-connection", method: .keyboardInteractive)), id: 50)
+        XCTAssertTrue(request.readableBytesView.suffix(28).elementsEqual(Array("keyboard-interactive".utf8) + Array(repeating: 0, count: 8)))
+        let password = SSHMessage.userAuthRequest(.init(username: "reader", service: "ssh-connection", method: .password("fixture-secret")))
+        XCTAssertFalse(String(describing: password).contains("fixture-secret"))
+        let prompts: [NIOSSHKeyboardChallenge.Prompt] = [.init("Account?", echo: true), .init("Code?", echo: false)]
+        for count in 0...2 {
+            let challenge = NIOSSHKeyboardChallenge(name: "Sign in", instruction: "Continue", language: "en", prompts: Array(prompts.prefix(count)))
+            _ = try check(.userAuthInfoRequest(challenge), id: 60)
+            let responses = SSHMessage.userAuthInfoResponse(.init(values: Array(["reader", "example-code"].prefix(count))))
+            _ = try check(responses, id: 61)
+            XCTAssertFalse(String(describing: responses).contains("example-code"))
+        }
+    }
+
+    func testRejectMalformedOrUnboundedFields() throws {
+        func reject(_ original: ByteBuffer) {
+            var buffer = original
+            XCTAssertThrowsError(try buffer.readSSHMessage()) { error in
+                XCTAssertEqual((error as? NIOSSHError)?.type, .invalidPacketFormat)
+            }
+            XCTAssertEqual(buffer.readerIndex, original.readerIndex)
+        }
+        var count = ByteBuffer()
+        count.writeInteger(UInt8(61))
+        count.writeInteger(UInt32.max)
+        reject(count)
+        let huge = String(repeating: "a", count: 2049)
+        for challenge in [NIOSSHKeyboardChallenge(name: huge, instruction: "", prompts: []),
+                          .init(name: "", instruction: "", prompts: Array(repeating: .init("?", echo: true), count: 9)),
+                          .init(name: "", instruction: "", prompts: [.init(huge, echo: false)])] {
+            var buffer = ByteBuffer()
+            buffer.writeSSHMessage(.userAuthInfoRequest(challenge))
+            reject(buffer)
+        }
+        var oversizedResponse = ByteBuffer()
+        oversizedResponse.writeSSHMessage(.userAuthInfoResponse(.init(values: [huge])))
+        reject(oversizedResponse)
+        var truncated = ByteBuffer()
+        truncated.writeSSHMessage(.userAuthInfoRequest(.init(name: "", instruction: "", prompts: [.init("?", echo: false)])))
+        truncated.moveWriterIndex(to: truncated.writerIndex - 1)
+        reject(truncated)
+        var invalid = ByteBuffer()
+        invalid.writeSSHMessage(.userAuthInfoResponse(.init(values: ["x"])))
+        invalid.setInteger(UInt8.max, at: invalid.writerIndex - 1)
+        reject(invalid)
+    }
+}
+
 final class StrictKeyExchangeTests: XCTestCase {
     func testMarkersMustMatchByFamilyAndRole() {
         let client = SSHKeyExchangeStateMachine.strictClientMarkers

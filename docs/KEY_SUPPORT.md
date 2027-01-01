@@ -37,6 +37,12 @@ Choose **Settings → SSH Keys → Import Key**, then choose a file or use the n
 
 *Simulator screenshots from the passing import UI test, using disposable keys generated in memory.*
 
+## Account passwords and interactive sign-in
+
+The [authentication picker](CONNECTIONS.md#choose-authentication) also supports SSH password login and RFC 4256 keyboard-interactive challenges. Host-key verification and any required hybrid exchange precede account authentication on each hop. A partially accepted key or password can be followed by keyboard-interactive verification. The app never retries a rejected password or code automatically.
+
+Only the sign-in method is added to the saved profile. An accepted password lives in memory for that connection, account and verified route in one foreground window. Disconnect, backgrounding, changes to the connection or trust, and login failure discard it. Server questions are bounded and displayed as plain text with control and direction characters replaced. Answers to those questions are never cached. As with a typed passphrase, Swift strings and framework copies cannot be reliably wiped.
+
 ## Secret lifecycle
 
 Only non-secret identity metadata (ID, name, algorithm, canonical public key, fingerprint, encrypted flag, and an opaque Keychain account reference) appears in the metadata JSON. Private material is stored as a generic-password Keychain item under the app's service, with `kSecAttrAccessibleWhenUnlockedThisDeviceOnly` and `kSecAttrSynchronizable = false`. Key material is never stored in UserDefaults. The explicit export flow below is the only way to save a private-key file outside Keychain. Keychain failure is an error, never a fallback to plaintext storage. This is device-local Keychain protection; it is not a claim of hardware-backed Ed25519.

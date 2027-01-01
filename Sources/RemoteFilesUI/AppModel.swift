@@ -47,6 +47,41 @@ private final class DownloadSceneRegistration {
     }
 }
 
+/// Keep a continuation only while the corresponding sheet is on screen. A stale
+/// dismissal must never cancel the next round, even if the server replies immediately.
+@MainActor @Observable
+final class SSHSignInCoordinator {
+    var foreground = false
+    private(set) var request: SSHSignInPrompt?
+    @ObservationIgnored private var waiting: CheckedContinuation<[String], Error>?
+
+    func ask(_ request: SSHSignInPrompt) async throws -> [String] {
+        guard foreground, waiting == nil else { throw CancellationError() }
+        return try await withTaskCancellationHandler {
+            try Task.checkCancellation()
+            return try await withCheckedThrowingContinuation {
+                waiting = $0
+                self.request = request
+            }
+        } onCancel: {
+            Task { @MainActor in self.finish(request.id, answers: nil) }
+        }
+    }
+
+    func finish(_ id: UUID, answers: [String]?) {
+        guard request?.id == id, let waiting else { return }
+        self.waiting = nil
+        request = nil
+        if let answers, foreground { waiting.resume(returning: answers) }
+        else { waiting.resume(throwing: CancellationError()) }
+    }
+
+    func cancel(connection: UUID? = nil) {
+        guard let request, connection == nil || connection == request.profile.id else { return }
+        finish(request.id, answers: nil)
+    }
+}
+
 @MainActor @Observable
 final class AppModel {
     enum Route: Hashable {
@@ -81,6 +116,8 @@ final class AppModel {
             }
         }
     }
+    let signIn: SSHSignInCoordinator
+    let credentials: SSHSessionCredentials
     let metadataStore: MetadataStore
     let readingPositions: ReadingPositionStore
     let searchIndexDirectory: URL
@@ -276,7 +313,17 @@ final class AppModel {
         }
     }
     var demo = false
-    var isForeground = true
+    var isForeground = true {
+        didSet {
+            signIn.foreground = isForeground
+            if !isForeground { clearCredentials() }
+        }
+    }
+
+    func clearCredentials(_ connection: UUID? = nil) {
+        credentials.clear(connection: connection)
+        signIn.cancel(connection: connection)
+    }
     private(set) var isDisconnecting = false
     private var disconnectWork: Task<Void, Never>?
     @ObservationIgnored private var disconnectKeepsKeys = false
@@ -302,6 +349,14 @@ final class AppModel {
          preferences: UserDefaults = .standard, identities suppliedStore: IdentityStore? = nil,
          initiallyForeground: Bool = true) throws {
         let identities = suppliedStore ?? IdentityStore.shared(directory: directory)
+        let signIn = SSHSignInCoordinator()
+        signIn.foreground = initiallyForeground
+        self.signIn = signIn
+        let credentials = SSHSessionCredentials { [weak signIn] request in
+            guard let signIn else { throw CancellationError() }
+            return try await signIn.ask(request)
+        }
+        self.credentials = credentials
         self.isForeground = initiallyForeground
         searchIndexDirectory = directory.appendingPathComponent("SearchIndexes-v1", isDirectory: true)
         sortStore = FolderSortStore.shared(directory: directory, preferences: preferences)
@@ -320,14 +375,15 @@ final class AppModel {
         trust = try HostTrustStore.shared(fileURL: directory.appendingPathComponent("known-hosts-v1.json"))
         self.publicKeyInstaller = publicKeyInstaller ?? SSHPublicKeyInstaller(trust: trust)
         // One session for each server, so opening a second leaves the first connected.
-        connectionService = fileService ?? CoalescingFileService(base: MultiHostFileService(identityStore: identities, trustStore: trust, metadataStore: metadataStore))
+        connectionService = fileService ?? CoalescingFileService(base: MultiHostFileService(identityStore: identities, trustStore: trust, metadataStore: metadataStore, credentials: credentials))
         service = connectionService
-        downloadTransport = fileService ?? SFTPRemoteFileService(identityStore: identities, trustStore: trust, metadataStore: metadataStore)
+        downloadTransport = fileService ?? SFTPRemoteFileService(identityStore: identities, trustStore: trust, metadataStore: metadataStore, credentials: credentials)
         transferTransport = fileService.map { $0 as? any RemoteFileUploading }
-            ?? MultiHostFileService(identityStore: identities, trustStore: trust, metadataStore: metadataStore)
+            ?? MultiHostFileService(identityStore: identities, trustStore: trust, metadataStore: metadataStore, credentials: credentials)
         Self.windows.add(self)
     }
     deinit {
+        credentials.clear()
         // A scene may be discarded without a background callback. Selectively lock any keys
         // no surviving foreground window is using or unlocking, or clear all when none remain.
         Task { @MainActor [identities, metadataStore] in
@@ -398,6 +454,7 @@ final class AppModel {
         // was read through its old settings isn't shown under the new ones, and its session ends.
         let affected = Set(previous.filter { !value.connections.contains($0) }.map(\.id))
         guard !affected.isEmpty else { return }
+        for id in affected { clearCredentials(id) }
         // Its downloads stop as they did in the window that changed it. That window stopped those it knew of;
         // these are any this one started on the connection as it was, before it heard. A download started on the
         // connection as it is now goes on, however late this window hears.
@@ -1033,6 +1090,11 @@ final class AppModel {
     /// Every way of resetting trust comes through here. Returns whether the key was forgotten.
     /// `profile` is the connection it was asked from, whose indexes go whether or not it is saved.
     @discardableResult func resetTrust(endpoint: HostEndpoint, of profile: ConnectionProfile? = nil) async -> Bool {
+        for window in Self.windows.allObjects where window.trust === trust {
+            for connection in window.metadata.connections where HostEndpoint.all(of: connection).contains(endpoint) {
+                window.clearCredentials(connection.id)
+            }
+        }
         await interruptDownloads(through: endpoint)
         await disconnect(preservingDownloads: true, keepingKeys: true)
         let saved = demo ? [] : await metadataStore.snapshot().connections
@@ -1127,7 +1189,9 @@ final class AppModel {
         guard !isDisconnecting, isConnectionSecurityError(error) || SFTPRemoteFileService.isTransportFailure(error) else { return }
         connectionFailureRevisions[profile.id, default: 0] += 1
         connectionStates[profile.id] = Self.disconnectedState
-        if (error as? IdentityError) == .hardwareKeyDeclined {
+        if case RemoteFileError.authenticationFailed = error {
+            declinedConfirmations.insert(profile.id)
+        } else if (error as? IdentityError) == .hardwareKeyDeclined {
             declinedConfirmations.insert(profile.id)
         } else {
             declinedConfirmations.remove(profile.id)
@@ -1184,6 +1248,7 @@ final class AppModel {
     /// including those downloads and other connections use, ask for its passphrase again. Disconnect and
     /// backgrounding lock them.
     func disconnect(preservingDownloads: Bool = false, preservingTransfers: Bool? = nil, keepingListings: Bool = false, keepingKeys: Bool = false) async {
+        clearCredentials()
         if let disconnectWork {
             // Joining a close that keeps keys must not leave them unlocked for a call that locks them.
             let joinedKeepsKeys = disconnectKeepsKeys
@@ -1240,6 +1305,7 @@ final class AppModel {
         }
         guard !isDisconnecting, disconnectWork == nil else { return }
         let id = profile.id
+        clearCredentials(id)
         indexUpdates.cancel(connection: id)
         routes.removeAll { $0.connectionID == id }
         parkedRoutes[id] = nil; hostOrder.removeAll { $0 == id }
@@ -1346,7 +1412,7 @@ final class AppModel {
         // shown; an explicit disconnect forgets them.
         if keepingListings {
             documents.removeAll(); documentOrder.removeAll()
-            for profile in metadata.connections where profile.identityIDs.contains(where: { id in
+            for profile in metadata.connections where profile.authMethod != .sshKey || profile.identityIDs.contains(where: { id in
                 metadata.identities.contains { $0.id == id && $0.needsInteractiveUnlock }
             }) { forgetListings(of: profile.id) }
             for key in directories.keys { directories[key]?.storedAt = nil }

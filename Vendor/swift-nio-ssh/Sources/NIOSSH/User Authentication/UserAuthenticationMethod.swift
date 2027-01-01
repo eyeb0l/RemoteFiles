@@ -18,7 +18,7 @@ import NIOCore
 /// Note: SSH certificate authentication is supported through the publicKey method,
 /// not as a separate authentication method. When using certificates, the publicKey
 /// method is used with a certified key.
-public struct NIOSSHAvailableUserAuthenticationMethods: OptionSet {
+public struct NIOSSHAvailableUserAuthenticationMethods: OptionSet, Sendable {
     public var rawValue: UInt8
 
     public init(rawValue: UInt8) {
@@ -29,7 +29,8 @@ public struct NIOSSHAvailableUserAuthenticationMethods: OptionSet {
     public static let password: NIOSSHAvailableUserAuthenticationMethods = .init(rawValue: 1 << 1)
     public static let hostBased: NIOSSHAvailableUserAuthenticationMethods = .init(rawValue: 1 << 2)
 
-    public static let all: NIOSSHAvailableUserAuthenticationMethods = [.publicKey, .password, .hostBased]
+    public static let keyboardInteractive = Self(rawValue: 1 << 3)
+    public static let all: NIOSSHAvailableUserAuthenticationMethods = [.publicKey, .password, .hostBased, .keyboardInteractive]
 }
 
 extension NIOSSHAvailableUserAuthenticationMethods {
@@ -42,6 +43,8 @@ extension NIOSSHAvailableUserAuthenticationMethods {
                 self.insert(.publicKey)
             case "password":
                 self.insert(.password)
+            case "keyboard-interactive":
+                self.insert(.keyboardInteractive)
             case "hostbased":
                 self.insert(.hostBased)
             default:
@@ -70,6 +73,7 @@ extension NIOSSHAvailableUserAuthenticationMethods {
             methods.append("hostbased")
         }
 
+        if self.contains(.keyboardInteractive) { methods.append("keyboard-interactive") }
         return methods
     }
 }
@@ -91,6 +95,8 @@ public struct NIOSSHUserAuthenticationRequest {
 
 public extension NIOSSHUserAuthenticationRequest {
     enum Request {
+        case keyboardInteractive
+        case responses([String])
         case publicKey(PublicKey)
         case password(Password)
         case hostBased(HostBased)
@@ -159,6 +165,7 @@ public struct NIOSSHUserAuthenticationOffer {
 
 public extension NIOSSHUserAuthenticationOffer {
     enum Offer {
+        case keyboardInteractive
         case privateKey(PrivateKey)
         case password(Password)
         case hostBased(HostBased)
@@ -215,6 +222,8 @@ extension SSHMessage.UserAuthRequestMessage {
             )
             let signature = try privateKeyRequest.privateKey.sign(dataToSign)
             self.method = .publicKey(.known(key: privateKeyRequest.publicKey, signature: signature))
+        case .keyboardInteractive:
+            self.method = .keyboardInteractive
         case .password(let passwordRequest):
             self.method = .password(passwordRequest.password)
         case .hostBased:
@@ -228,6 +237,7 @@ extension SSHMessage.UserAuthRequestMessage {
 /// The outcome of a user authentication attempt.
 public enum NIOSSHUserAuthenticationOutcome {
     case success
+    case challenge(NIOSSHKeyboardChallenge)
     case partialSuccess(remainingMethods: NIOSSHAvailableUserAuthenticationMethods)
     case failure
 }
@@ -235,12 +245,15 @@ public enum NIOSSHUserAuthenticationOutcome {
 enum NIOSSHUserAuthenticationResponseMessage {
     case success
     case failure(SSHMessage.UserAuthFailureMessage)
+    case challenge(NIOSSHKeyboardChallenge)
     case publicKeyOK(SSHMessage.UserAuthPKOKMessage)
 }
 
 extension NIOSSHUserAuthenticationResponseMessage {
     init(_ outcome: NIOSSHUserAuthenticationOutcome, supportedMethods: NIOSSHAvailableUserAuthenticationMethods) {
         switch outcome {
+        case .challenge(let challenge):
+            self = .challenge(challenge)
         case .success:
             self = .success
         case .partialSuccess(remainingMethods: let remaining):

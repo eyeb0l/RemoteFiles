@@ -16,6 +16,7 @@ struct ConnectionEditor: View {
     @State private var directory = ""
     /// No longer shown, but kept so saving an older connection doesn't change it.
     @State private var tailscale = false
+    @State private var authMethod = ConnectionAuthMethod.sshKey
     @State private var identityID: UUID?
     @State private var resetTrust = false
     @State private var saving = false
@@ -37,7 +38,7 @@ struct ConnectionEditor: View {
         var id: UUID { profile.id }
     }
     private var connection: ConnectionProfile? {
-        guard let identityID, let targetPort = Int(port) else { return nil }
+        guard authMethod != .sshKey || identityID != nil, let targetPort = Int(port) else { return nil }
         let hop: JumpHost?
         if useJumpHost {
             guard let jumpIdentityID, let hopPort = Int(jumpPort) else { return nil }
@@ -46,7 +47,7 @@ struct ConnectionEditor: View {
         } else { hop = nil }
         return ConnectionProfile(id: existing?.id ?? UUID(), name: name.trimmingCharacters(in: .whitespacesAndNewlines),
                                  host: host.trimmingCharacters(in: .whitespacesAndNewlines), port: targetPort,
-                                 username: username.trimmingCharacters(in: .whitespacesAndNewlines), identityID: identityID,
+                                 username: username.trimmingCharacters(in: .whitespacesAndNewlines), identityID: identityID, authMethod: authMethod,
                                  startingDirectory: directory, usesTailscale: tailscale, jumpHost: hop,
                                  requiresPostQuantumKeyExchange: requirePostQuantum)
     }
@@ -77,7 +78,7 @@ struct ConnectionEditor: View {
 
     static func problems(name: String, host: String, username: String, identityID: UUID?, port: String,
                          useJumpHost: Bool, jumpHost: String, jumpUsername: String, jumpIdentityID: UUID?,
-                         jumpPort: String, identities: [IdentityMetadata]) -> [Field: String] {
+                         jumpPort: String, identities: [IdentityMetadata], authMethod: ConnectionAuthMethod = .sshKey) -> [Field: String] {
         var result: [Field: String] = [:]
         if name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { result[.name] = "Enter a display name." }
         func endpoint(_ host: String, _ username: String, _ identity: UUID?, _ port: String, jump: Bool) {
@@ -85,7 +86,7 @@ struct ConnectionEditor: View {
             if username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || username.contains("\0") {
                 result[jump ? .jumpUsername : .username] = jump ? "Enter the jump account username." : "Enter the account username."
             }
-            if !identities.contains(where: { $0.id == identity }) {
+            if (jump || authMethod == .sshKey), !identities.contains(where: { $0.id == identity }) {
                 result[jump ? .jumpIdentity : .identity] = jump ? "Choose an available key for the jump host." : "Choose an available SSH key."
             }
             if !(1...65535).contains(Int(port) ?? 0) {
@@ -113,7 +114,7 @@ struct ConnectionEditor: View {
     var body: some View {
         let problems = Self.problems(name: name, host: host, username: username, identityID: identityID, port: port,
                                     useJumpHost: useJumpHost, jumpHost: jumpHost, jumpUsername: jumpUsername,
-                                    jumpIdentityID: jumpIdentityID, jumpPort: jumpPort, identities: model.metadata.identities)
+                                    jumpIdentityID: jumpIdentityID, jumpPort: jumpPort, identities: model.metadata.identities, authMethod: authMethod)
         let showHints = edited || existing != nil || installWhenSaving
         Form {
             Section {
@@ -130,23 +131,40 @@ struct ConnectionEditor: View {
             } header: { Text("Server") } footer: {
                 Text("Leave the directory blank to start in the account’s home folder, or enter a full path such as /srv/files.")
             }
-            Section("SSH identity") {
-                if model.metadata.identities.isEmpty {
-                    Text("Generate a new key, or import one you already use.").font(.footnote).foregroundStyle(.secondary)
-                } else {
-                    Picker("Choose Existing Key", selection: $identityID) {
-                        Text("Choose a key").tag(nil as UUID?)
-                        ForEach(model.metadata.identities) { key in Text(key.name).tag(Optional(key.id)) }
-                    }
-                    .accessibilityHint(showHints ? (problems[.identity] ?? "") : "")
+            Section {
+                Picker("Authentication", selection: $authMethod) {
+                    Text("SSH Key").tag(ConnectionAuthMethod.sshKey)
+                    Text("Password").tag(ConnectionAuthMethod.password)
+                    Text("Interactive (2FA)").tag(ConnectionAuthMethod.keyboardInteractive)
                 }
-                if showHints { hint(problems[.identity]) }
-                NavigationLink("Generate or Import Key", destination: KeyManagerView(model: model))
-                if !useJumpHost {
-                    Toggle("Install Public Key When Saving", isOn: $installWhenSaving)
-                    if installWhenSaving {
-                        Text("You’ll enter the account’s password once to add the key to the server. The connection is saved after that.")
-                            .font(.footnote).foregroundStyle(.secondary)
+            } footer: {
+                if authMethod == .sshKey {
+                    Text("If the server requires a second factor, you’ll be asked after the key is accepted.")
+                } else {
+                    Text(authMethod == .password
+                         ? "You’ll be asked when you connect. Your account password can be reused during this foreground session and is never saved."
+                         : "Answer the server’s questions when you connect. Passwords and codes entered here are never saved or reused.")
+                }
+            }
+            if authMethod == .sshKey {
+                Section("SSH identity") {
+                    if model.metadata.identities.isEmpty {
+                        Text("Generate a new key, or import one you already use.").font(.footnote).foregroundStyle(.secondary)
+                    } else {
+                        Picker("Choose Existing Key", selection: $identityID) {
+                            Text("Choose a key").tag(nil as UUID?)
+                            ForEach(model.metadata.identities) { key in Text(key.name).tag(Optional(key.id)) }
+                        }
+                        .accessibilityHint(showHints ? (problems[.identity] ?? "") : "")
+                    }
+                    if showHints { hint(problems[.identity]) }
+                    NavigationLink("Generate or Import Key", destination: KeyManagerView(model: model))
+                    if !useJumpHost {
+                        Toggle("Install Public Key When Saving", isOn: $installWhenSaving)
+                        if installWhenSaving {
+                            Text("You’ll enter the account’s password once to add the key to the server. The connection is saved after that.")
+                                .font(.footnote).foregroundStyle(.secondary)
+                        }
                     }
                 }
             }
@@ -178,6 +196,9 @@ struct ConnectionEditor: View {
                         }
                         .accessibilityHint(problems[.jumpIdentity] ?? "")
                         hint(problems[.jumpIdentity])
+                        if authMethod != .sshKey {
+                            NavigationLink("Generate or Import Jump Key", destination: KeyManagerView(model: model))
+                        }
                         Text("Connects through another SSH server first. It must allow TCP forwarding and look up the hostname above.")
                             .font(.footnote).foregroundStyle(.secondary)
                         if existing?.jumpHost != nil {
@@ -197,9 +218,11 @@ struct ConnectionEditor: View {
                 DisclosureGroup("Before you connect") {
                     Group {
                         Text("The account needs SSH access with SFTP. Browsing and searching are read-only. RemoteFiles changes files only when you ask.")
-                        Text(useJumpHost
+                        if authMethod == .sshKey {
+                            Text(useJumpHost
                              ? "Add the key to each server from SSH Keys → Install Public Key on Server."
                              : "To set up the key, turn on Install Public Key When Saving, or add the public key to the account’s ~/.ssh/authorized_keys yourself.")
+                        }
                         Text("Using Tailscale? Enter the server’s MagicDNS name or Tailscale IP address.")
                     }
                     .font(.footnote).foregroundStyle(.secondary)
@@ -208,6 +231,7 @@ struct ConnectionEditor: View {
         }
         .onChange(of: [name, host, username, directory, port]) { edited = true }
         .onChange(of: nameFocused) { if !nameFocused { edited = true } }
+        .onChange(of: authMethod) { installWhenSaving = false }
         .onChange(of: identityID) { previous, _ in if previous != nil { edited = true } }
         .navigationTitle(existing == nil ? "Add Connection" : "Edit Connection")
         .navigationBarTitleDisplayMode(.inline)
@@ -216,7 +240,7 @@ struct ConnectionEditor: View {
             ToolbarItem(placement: .confirmationAction) {
                 Button("Save") {
                     guard let value = connection, valid else { return }
-                    if installWhenSaving && !useJumpHost,
+                    if value.authMethod == .sshKey && installWhenSaving && !useJumpHost,
                        let identity = model.metadata.identities.first(where: { $0.id == value.identityID }) {
                         installation = ConnectionKeySetup(profile: value, identity: identity)
                     } else {
@@ -240,6 +264,7 @@ struct ConnectionEditor: View {
         }
         .onAppear {
             if !initialized, let existing {
+                authMethod = existing.authMethod
                 name = existing.name; host = existing.host; username = existing.username
                 if let jump = existing.jumpHost {
                     useJumpHost = true; jumpHost = jump.host; jumpPort = String(jump.port)

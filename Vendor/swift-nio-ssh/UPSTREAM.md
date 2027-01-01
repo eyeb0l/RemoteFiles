@@ -52,6 +52,14 @@ The pinned commit exists only in that personal fork. If it disappears, start fro
 
 ## Local changes
 
+RFC 4256 keyboard-interactive authentication adds the method offer, information requests
+and responses in SSHMessages and KeyboardInteractive, and asynchronous client and server
+rounds in the authentication and connection state machines. Method 60 shares a number with
+PK_OK. Its payload shape and the outstanding authentication method distinguish the two.
+Each round allows eight fields and 2,048 UTF-8 bytes per string. The response count must match.
+The client delegate receives partial success separately from the remaining methods, so an
+accepted first factor can lead to another. See KeyboardInteractiveWireTests and SessionAuthenticationTests.
+
 Their tests are in the app's `Tests/RemoteFilesCoreTests`, which CI runs; this package has no test target.
 
 Local fix: `NIOSSHHandler` holds application writes while a rekey is waiting for local

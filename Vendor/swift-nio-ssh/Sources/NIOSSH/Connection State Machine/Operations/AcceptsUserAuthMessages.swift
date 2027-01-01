@@ -78,6 +78,14 @@ extension AcceptsUserAuthMessages {
         }
     }
 
+    mutating func receiveResponses(_ responses: KeyboardResponses) throws -> SSHConnectionStateMachine.StateMachineInboundProcessResult {
+        let (username, future) = try userAuthStateMachine.receiveResponses(responses)
+        let attributes = connectionAttributes
+        let banner: SSHServerConfiguration.UserAuthBanner?
+        if case .server(let config) = role { banner = config.banner } else { banner = nil }
+        return .possibleFutureMessage(future.map { Self.transform($0, connectionAttributes: attributes, username: username, banner: banner) })
+    }
+
     /// We've received a user auth success message.
     ///
     /// If this method completes without throwing, user auth has completed.
@@ -115,6 +123,8 @@ extension AcceptsUserAuthMessages {
             return SSHMultiMessage(.userAuthSuccess)
         case .failure(let message):
             return SSHMultiMessage(.userAuthFailure(message))
+        case .challenge(let challenge):
+            return SSHMultiMessage(.userAuthInfoRequest(challenge))
         case .publicKeyOK(let message):
             return SSHMultiMessage(.userAuthPKOK(message))
         }

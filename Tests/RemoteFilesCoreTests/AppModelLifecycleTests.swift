@@ -5,7 +5,7 @@ import UIKit
 import UniformTypeIdentifiers
 import Crypto
 import NIOSSH
-import RemoteFilesCore
+@testable import RemoteFilesCore
 @testable import RemoteFilesUI
 
 private actor BackgroundExportService: RemoteFileService {
@@ -158,7 +158,7 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
     }
     func downloadFile(profile: ConnectionProfile, path: String, allowedRoot: String, destination: URL, limit: Int) async throws -> RemoteEntry {
         while held.contains(path) { try await Task.sleep(for: .milliseconds(10)) }
-        if let key = keys[profile.identityID] {
+        if let id = profile.identityID, let key = keys[id] {
             do { _ = try await identities.unlock(key) }
             catch IdentityError.missingPassphrase { throw ConnectionIdentityUnlockRequired(identity: key) }
         }
@@ -225,6 +225,98 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
         model.editorCovers = false
         sheet.wrappedValue = false
         XCTAssertNil(model.errorMessage)
+    }
+
+    func testSessionAuthenticationEditorAndRetry() async throws {
+        let model = try AppModel(directory: temporaryURL())
+        for method in [ConnectionAuthMethod.password, .keyboardInteractive] {
+            var profile = ConnectionProfile(name: "Files", host: "files.invalid", username: "reader", authMethod: method)
+            XCTAssertTrue(ConnectionEditor.valid(profile, identities: []))
+            let saved = await ConnectionEditor.save(profile, in: model)
+            XCTAssertTrue(saved)
+            XCTAssertEqual(model.profile(profile.id), profile)
+            model.routes = [.folder(profile.id, "/")]
+            model.handle(RemoteFileError.authenticationFailed, profile: profile)
+            let revision = model.sessionRevision
+            model.sceneBecameActive()
+            XCTAssertEqual(model.sessionRevision, revision, "A rejected credential needs an explicit retry")
+            profile.jumpHost = JumpHost(host: "jump.invalid", username: "jump", identityID: UUID())
+            XCTAssertFalse(ConnectionEditor.valid(profile, identities: []))
+            let problems = ConnectionEditor.problems(name: "Files", host: profile.host, username: profile.username, identityID: nil,
+                port: "22", useJumpHost: true, jumpHost: "jump.invalid", jumpUsername: "jump", jumpIdentityID: nil,
+                jumpPort: "22", identities: [], authMethod: method)
+            XCTAssertEqual(Set(problems.keys), [.jumpIdentity])
+        }
+    }
+
+    func testInteractiveJumpPromptIgnoresStaleDismissalAndClearsOnBackground() async throws {
+        let model = try AppModel(directory: temporaryURL())
+        let hop = JumpHost(host: "jump.invalid", username: "hop", identityID: UUID())
+        let profile = ConnectionProfile(name: "Remote", host: "files.invalid", username: "reader", authMethod: .password, jumpHost: hop)
+        let challenge = NIOSSHKeyboardChallenge(name: "Verify", instruction: String(repeating: "x", count: 1024),
+                                                prompts: [.init("Code", echo: false)])
+        func round() -> SSHSignInPrompt {
+            .init(profile: profile, endpoint: HostEndpoint(host: hop.host), username: hop.username, challenge: challenge)
+        }
+        let first = round(), next = round()
+        XCTAssertTrue(first.isJumpHost)
+        XCTAssertFalse(first.isPassword)
+        XCTAssertEqual(first.username, "hop")
+        XCTAssertEqual(first.instruction.count, 513)
+        let response = Task { try await model.signIn.ask(first) }
+        try await waitUntil { model.signIn.request?.id == first.id }
+        model.signIn.finish(first.id, answers: ["one"])
+        _ = try await response.value
+        let pending = Task { try await model.signIn.ask(next) }
+        try await waitUntil { model.signIn.request?.id == next.id }
+        model.signIn.finish(first.id, answers: nil)
+        XCTAssertEqual(model.signIn.request?.id, next.id)
+        await model.background()
+        do { _ = try await pending.value; XCTFail() } catch is CancellationError {}
+        XCTAssertNil(model.signIn.request)
+    }
+
+    func testSessionAuthenticationClearsOnCloseAndCancelsLateAnswers() async throws {
+        let model = try AppModel(directory: temporaryURL())
+        let profile = ConnectionProfile(name: "Files", host: "files.invalid", username: "reader", authMethod: .password)
+        _ = await model.saveConnection(profile)
+        let keys = ServerHostKeys(destination: try .init(publicKey: NIOSSHPrivateKey(ed25519Key: Curve25519.Signing.PrivateKey()).publicKey))
+        func ask() -> Task<[String], Error> {
+            let request = SSHSignInPrompt(profile: profile, endpoint: .destination(of: profile), username: profile.username, challenge: nil)
+            let id = model.credentials.begin(profile.id)
+            return Task {
+                let value = try await model.credentials.answer(request, attempt: id, keys: keys)
+                model.credentials.finish(id, success: true)
+                return value
+            }
+        }
+        for action in 0...4 {
+            let first = ask()
+            try await waitUntil { model.signIn.request != nil }
+            let request = try XCTUnwrap(model.signIn.request)
+            XCTAssertTrue(request.isPassword)
+            model.signIn.finish(request.id, answers: ["session-only"])
+            _ = try await first.value
+            let reused = try await ask().value
+            XCTAssertEqual(reused, ["session-only"])
+            switch action {
+            case 0: await model.disconnect()
+            case 1: await model.background(); model.sceneBecameActive()
+            case 2: _ = await model.resetTrust(endpoint: .destination(of: profile), of: profile)
+            case 3:
+                var edited = profile; edited.name = "Edited"
+                _ = await model.saveConnection(edited)
+            default: await model.removeConnection(profile)
+            }
+        }
+        let pending = ask()
+        try await waitUntil { model.signIn.request != nil }
+        let stale = try XCTUnwrap(model.signIn.request)
+        await model.background()
+        XCTAssertNil(model.signIn.request)
+        model.signIn.finish(stale.id, answers: ["late"])
+        do { _ = try await pending.value; XCTFail("Backgrounding must invalidate pending input") }
+        catch is CancellationError {}
     }
 
     func testConnectionEditorShowsFieldSpecificGuidanceAndFlagsHiddenErrors() throws {
@@ -1268,7 +1360,7 @@ private actor KeyedDownloadService: RemoteFileService, RemoteFileSessionClosing 
         model.pinOffline(profile: profile, entry: .init(name: "copy.txt", path: "/fixture/copy.txt", kind: .file))
         try await waitUntil { model.pinningName == nil }
         XCTAssertEqual(model.connectionStates[profile.id], "Disconnected", "Transport failures still update connection state")
-        let identity = IdentityMetadata(id: profile.identityID, name: "Locked", publicKey: "", fingerprint: "", requiresPassphrase: true, keychainReference: "fixture")
+        let identity = IdentityMetadata(id: try XCTUnwrap(profile.identityID), name: "Locked", publicKey: "", fingerprint: "", requiresPassphrase: true, keychainReference: "fixture")
         await service.failDownloads(ConnectionIdentityUnlockRequired(identity: identity))
         model.pinOffline(profile: profile, entry: .init(name: "copy.txt", path: "/fixture/copy.txt", kind: .file))
         try await waitUntil { model.pinningName == nil }
