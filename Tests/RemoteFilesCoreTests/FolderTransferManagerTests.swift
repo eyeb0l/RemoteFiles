@@ -845,13 +845,21 @@ final class FolderTransferManagerTests: XCTestCase {
         let original = Data([1, 2, 3, 4, 5, 6]), rewritten = Data([9, 8, 7, 4, 5, 6])
         let paused = try await pausedPartials(["a", "b"], data: original, of: item, in: directory)
 
-        let middle = FolderServer(locations, pages: ["": replay], holding: busy ? [.list("")] : [],
+        let middle = FolderServer(locations, pages: ["": replay], holding: busy ? [.list(""), .get("a"), .get("b")] : [],
                                   refusing: [.get("a"), .get("b")])
         let second = try manager(directory)
         try start(paused, in: second, service: middle)
         var reader: OpaquePointer?
         defer { if let reader { sqlite3_close(reader) } }
         if busy {
+            // Both refusals must be saved before the lock. The worker asks for the
+            // listing after the first and reports at most every 100 ms.
+            for (index, name) in ["a", "b"].enumerated() {
+                try await waitFor(.get(name), on: middle, in: second)
+                try await Task.sleep(for: .milliseconds(150))
+                await middle.unblock(.get(name))
+                try await waitUntil("the saved refusal of \(name)") { second.items.first?.failed == index + 1 }
+            }
             try await waitFor(.list(""), on: middle, in: second)
             let database = locations.ledger.appendingPathComponent("members.sqlite")
             XCTAssertEqual(sqlite3_open_v2(database.path, &reader, SQLITE_OPEN_READWRITE, nil), SQLITE_OK)
