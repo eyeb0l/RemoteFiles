@@ -193,19 +193,21 @@ evidence.
 | ProFTPD 1.3.8 `mod_sftp`, `DefaultRoot`, default channels | All five passed |
 | SFTPGo 2.6.6, virtual root `/` | All five passed |
 | ProFTPD with `SFTPMaxChannels 1` | Incompatible: see below |
-| Dropbear 2024.85 with OpenSSH's `sftp-server` | Incompatible: see below |
+| Dropbear 2024.85 with OpenSSH's `sftp-server` | No shared cipher in this run. See the subsequent change below |
 
 Findings:
 
-- **Dropbear cannot connect.** This Dropbear build (Alpine 3.20's 2024.85) offers only
-  `chacha20-poly1305@openssh.com`, `aes128-ctr` and `aes256-ctr`, while AES-GCM is the only cipher family
-  the app's SSH stack (swift-nio-ssh) implements. Every connection ends in key exchange (the server logs
-  `No matching algo enc c->s`). The app now says it has no secure connection method in common with the
-  server and lists what it needs, AES-GCM included, instead of a generic error. The SSH stack tells a missing key
-  exchange from the rest, but the message names no single cause.
-  `testServerWithoutAESGCMReportsNoCommonAlgorithms` covers it with OpenSSH offering Dropbear's ciphers, and
-  `testServerWithoutCommonKeyExchangeReportsNoCommonAlgorithms` with AES-GCM offered but no shared key exchange. Routers and small embedded storage often run Dropbear.
-  Supporting it would need ChaCha20-Poly1305 in the vendored SSH stack; no algorithm was added or weakened.
+- **Dropbear had no shared cipher in the November run.** Alpine 3.20's Dropbear 2024.85 offered
+  `chacha20-poly1305@openssh.com`, `aes128-ctr` and `aes256-ctr`. RemoteFiles then offered only AES-GCM.
+  RemoteFiles now offers `aes256-gcm@openssh.com`, `aes128-gcm@openssh.com` and
+  `chacha20-poly1305@openssh.com`, in that order. ChaCha20-Poly1305 requires strict key exchange.
+  A compatible host key, key exchange and SFTP subsystem are still required.
+  `testDropbearCipherOfferWithCurve25519AgreesOnChaCha20` uses this cipher list on OpenSSH.
+  `testOpenSSHChaCha20Poly1305TransfersAcrossRekeys` forces ChaCha20-Poly1305 alone for listing,
+  uploading and reading across rekeys. The Dropbear container itself still needs a fresh run.
+  `testServerWithOnlyCTRCiphersReportsNoCommonAlgorithms` and
+  `testServerWithoutCommonKeyExchangeReportsNoCommonAlgorithms` cover refusal of a CTR-only
+  server and a server with no shared key exchange.
 - **ProFTPD drops the session when its channel limit is reached.** With `SFTPMaxChannels 1` it refuses a
   second channel (with reason "unknown channel type") and then disconnects the whole connection, which an
   independent client (Paramiko) also lost. Any client that opens a second channel loses the session, so the

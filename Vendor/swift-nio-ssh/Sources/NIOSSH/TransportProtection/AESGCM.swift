@@ -79,9 +79,12 @@ extension AESGCMTransportProtection: NIOSSHTransportProtection {
         self.inboundNonce = try SSHAESGCMNonce(keyExchangeResult: newKeys.initialInboundIV)
     }
 
-    func decryptFirstBlock(_: inout ByteBuffer) throws {
-        // For us, decrypting the first block is very easy: do nothing. The length bytes are already
-        // unencrypted!
+    func decryptFirstBlock(_ source: inout ByteBuffer, sequenceNumber: UInt32) throws -> UInt32 {
+        // AES-GCM authenticates the cleartext length.
+        guard let length = source.getInteger(at: source.readerIndex, as: UInt32.self) else {
+            throw NIOSSHError.invalidEncryptedPacketLength
+        }
+        return length
     }
 
     func decryptAndVerifyRemainingPacket(_ source: inout ByteBuffer, sequenceNumber: UInt32) throws -> ByteBuffer {

@@ -1035,14 +1035,12 @@ public actor SFTPRemoteFileService: RemoteFileService, KeyExchangeReporting, Pro
             + "Update the server, or turn off Require Post-Quantum Key Exchange in the connection's Advanced settings."
     }
 
-    /// The SSH stack reports every key-exchange, host-key, cipher and MAC mismatch as the same error, without
-    /// saying which list failed, so the message names everything the app needs rather than guessing. A missing
-    /// AES-GCM cipher (stock Dropbear offers none) is the common case. No weaker algorithm is enabled as a fallback.
+    /// Several negotiation failures share one error, so name the requirements without guessing which failed.
     nonisolated static func noCommonAlgorithms(jumpHost: Bool) -> String {
         "RemoteFiles and this server\(jumpHost ? " or its jump host" : "") have no secure connection method in common, so it can't connect. "
-            + "RemoteFiles needs AES-GCM encryption (aes128-gcm@openssh.com or aes256-gcm@openssh.com), "
-            + "Curve25519 or elliptic-curve Diffie-Hellman key exchange, and an Ed25519 or ECDSA host key, and doesn't fall back to weaker methods. "
-            + "Some servers, including Dropbear, don't offer AES-GCM. Ask the server's administrator which of these the server lacks."
+            + "RemoteFiles needs AES-GCM encryption (aes256-gcm@openssh.com or aes128-gcm@openssh.com) or ChaCha20-Poly1305 (chacha20-poly1305@openssh.com) with strict key exchange, "
+            + "Curve25519 or elliptic-curve Diffie-Hellman key exchange, and an Ed25519 or ECDSA host key. "
+            + "RemoteFiles doesn't fall back to weaker methods. Ask the server's administrator which of these the server lacks."
     }
 
     /// Short operations share the session's SFTP channel, saving the channel-open, subsystem and

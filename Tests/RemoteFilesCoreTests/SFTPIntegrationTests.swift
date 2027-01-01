@@ -299,11 +299,63 @@ final class SFTPIntegrationTests: XCTestCase {
         try await waitUntil("No transfer borrowed browsing's channel", every: .milliseconds(1)) { await service.metrics().foregroundLoans > 0 }
     }
 
-    /// Stock Dropbear offers only ChaCha20-Poly1305 and AES-CTR. A server like it must be refused with a message
-    /// that says why, not a generic connection failure, and nothing weaker may be tried instead.
-    func testServerWithoutAESGCMReportsNoCommonAlgorithms() async throws {
-        try await assertNoCommonAlgorithms(
-            options: ["Ciphers=chacha20-poly1305@openssh.com,aes128-ctr,aes256-ctr"], serverLog: "no matching cipher found")
+    func testOpenSSHChaCha20Poly1305TransfersAcrossRekeys() async throws {
+        let cipher = "chacha20-poly1305@openssh.com"
+        let server = try await limitedServer(sessions: 10, options: [
+            "Ciphers=" + cipher, "LogLevel=DEBUG3", "RekeyLimit=32K", "KexAlgorithms=mlkem768x25519-sha256",
+            // No overlap with the client's MAC list. OpenSSH AEAD has its own authentication.
+            "MACs=hmac-sha2-512"
+        ])
+        let (service, profile) = (server.service, server.profile)
+        let root = server.fixture.files
+        let name = UUID().uuidString + ".bin"
+        let local = URL(fileURLWithPath: server.directory).appendingPathComponent(name)
+        var bytes = Data()
+        for _ in 0..<2048 { bytes.append(contentsOf: UInt8.min...UInt8.max) }
+        bytes.append(42)
+        try bytes.write(to: local)
+        defer { try? FileManager.default.removeItem(at: local) }
+        let before = try await service.listDirectory(profile: profile, path: root)
+        XCTAssertFalse(before.entries.contains { $0.name == name })
+        let initial = try server.log().components(separatedBy: "SSH2_MSG_NEWKEYS received").count - 1
+        XCTAssertGreaterThanOrEqual(initial, 1)
+
+        let entry = try await service.uploadFile(profile: profile,
+            request: .init(directory: root, name: name, conflict: .fail,
+                           partialName: UploadRequest.partialName(for: UUID()), limit: UInt64(bytes.count)),
+            source: LocalFileTransferSource(url: local), started: { _, _ in }, progress: { _ in })
+        defer { try? FileManager.default.removeItem(atPath: entry.path) }
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: entry.path)), bytes)
+        let download = try await service.readFile(profile: profile, path: entry.path, limit: bytes.count)
+        XCTAssertEqual(download, bytes)
+        let after = try await service.listDirectory(profile: profile, path: root)
+        XCTAssertTrue(after.entries.contains { $0.name == name })
+        let log = try server.log()
+        XCTAssertTrue(log.contains("will use strict KEX ordering"))
+        XCTAssertTrue(log.contains("server->client cipher: " + cipher))
+        XCTAssertTrue(log.contains("client->server cipher: " + cipher))
+        XCTAssertGreaterThan(log.components(separatedBy: "SSH2_MSG_NEWKEYS received").count - 1, initial)
+        let metrics = await service.metrics()
+        XCTAssertEqual(metrics.connections, 1)
+    }
+
+    func testDropbearCipherOfferWithCurve25519AgreesOnChaCha20() async throws {
+        try await assertKeyExchange("curve25519-sha256", options: [
+            "KexAlgorithms=curve25519-sha256", "Ciphers=chacha20-poly1305@openssh.com,aes128-ctr,aes256-ctr"
+        ])
+    }
+
+    func testOpenSSHChaCha20WithSHA384AndSHA512KeyExchange() async throws {
+        // SHA-384 needs a partial second digest. SHA-512 fills the key in one.
+        for algorithm in ["ecdh-sha2-nistp384", "sntrup761x25519-sha512"] {
+            try await assertKeyExchange(algorithm, options: [
+                "KexAlgorithms=" + algorithm, "Ciphers=chacha20-poly1305@openssh.com"
+            ])
+        }
+    }
+
+    func testServerWithOnlyCTRCiphersReportsNoCommonAlgorithms() async throws {
+        try await assertNoCommonAlgorithms(options: ["Ciphers=aes128-ctr,aes256-ctr"], serverLog: "no matching cipher found")
     }
 
     /// A key-exchange mismatch fails negotiation with the same error while AES-GCM is on offer, so the message
@@ -409,11 +461,11 @@ final class SFTPIntegrationTests: XCTestCase {
 
     /// The requirement explains only a key-exchange mismatch; a missing cipher still gets the general message.
     func testRequirementLeavesOtherMismatchesWithTheGeneralMessage() async throws {
-        let server = try await limitedServer(sessions: 10, options: ["Ciphers=chacha20-poly1305@openssh.com,aes128-ctr"])
+        let server = try await limitedServer(sessions: 10, options: ["Ciphers=aes128-ctr"])
         var profile = server.profile; profile.requiresPostQuantumKeyExchange = true
         do {
             _ = try await server.service.listDirectory(profile: profile, path: server.fixture.files)
-            XCTFail("A server without AES-GCM must not connect")
+            XCTFail("A CTR-only server must not connect")
         } catch RemoteFileError.securityFailure(let message) {
             XCTAssertEqual(message, SFTPRemoteFileService.noCommonAlgorithms(jumpHost: false))
         }

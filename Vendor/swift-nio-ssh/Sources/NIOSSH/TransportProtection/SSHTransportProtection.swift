@@ -67,17 +67,9 @@ public protocol NIOSSHTransportProtection: AnyObject {
     /// A rekey has occurred and the encryption keys need to be changed.
     func updateKeys(_ newKeys: NIOSSHSessionKeys) throws
 
-    /// Given the first cipher block size, decrypt the length field.
-    ///
-    /// This function will be called whenever `source` has at least `cipherBlockSize` bytes
-    /// available to read. The result of this call should be that the first four bytes of
-    /// `source` now contain the plaintext length. The protection implementation is allowed to
-    /// decrypt more if it chooses to, and may use the `source` buffer to store the result.
-    ///
-    /// It is guaranteed that `decryptRemainingPacket` will be called with exactly the same buffer
-    /// passed to `source`. Thus some implementations will be able to avoid storing state for
-    /// partial packet decryption.
-    func decryptFirstBlock(_ source: inout ByteBuffer) throws
+    /// Return the untrusted length for this sequence, leaving any authenticated header bytes
+    /// available for verification. The parser calls this once it has at least one cipher block.
+    func decryptFirstBlock(_ source: inout ByteBuffer, sequenceNumber: UInt32) throws -> UInt32
 
     /// Decrypt the remainder of the packet.
     ///

@@ -30,8 +30,9 @@ calls. All of it is in the pinned upstream commit.
 - SFTP calls with a `send…` form that RemoteFiles uses instead, and calls it has no use for: `getAttributes`,
   `setAttributes`, `readAttributes`, `readAll`, `write`, `rmdir`, `withFile` and `withSFTP`.
 - `SSHAlgorithms`, with the `diffie-hellman-group14` key exchanges, the `aes128-ctr` cipher and the
-  SHA-1 RSA keys it could switch on. None was ever enabled: a server without AES-GCM is refused. The cipher
-  also compared packet MACs with `==`, which isn't constant-time, so restore it only with that fixed.
+  SHA-1 RSA keys it could switch on. None was ever enabled. The vendored NIOSSH offers only AES-GCM
+  and OpenSSH ChaCha20-Poly1305. The removed CTR cipher compared packet MACs with `==`, which
+  isn't constant-time, so restore it only with that fixed.
 - `bcrypt.c`, the password hash. `bcrypt-kdf.c` derives from it and now carries its licence notice.
 
 Upstream refused a channel the server opened unless a forwarding handler was registered for it. The client's
