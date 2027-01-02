@@ -43,7 +43,8 @@ extension XCUIApplication {
     /// press for a tap, which opens the row instead, so then this goes back and presses again.
     func choose(_ action: String, fromMenuOf row: XCUIElement) {
         XCTAssertTrue(row.waitForExistence(timeout: 10), debugDescription)
-        let item = buttons[action]
+        // The folder's own Select button stays behind the open menu.
+        let item = buttons.matching(NSPredicate(format: "label == %@ AND identifier != 'folder-select'", action)).firstMatch
         row.press(forDuration: 1.2)
         if !item.waitForExistence(timeout: 10), !row.isHittable {
             print("UI LONG PRESS opened \(row) instead of its menu")
@@ -2744,8 +2745,11 @@ final class FileManagementUITests: XCTestCase {
         XCTAssertTrue(moveHere.waitForExistence(timeout: 10), app.debugDescription)
         // It opens on the folder the items are in, where there is nowhere to move them to.
         XCTAssertFalse(moveHere.isEnabled)
-        let empty = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Empty,")).firstMatch
-        XCTAssertTrue(empty.waitForExistence(timeout: 10), app.debugDescription); empty.tap()
+        // The folder behind the sheet has a row of the same name, which can't be tapped.
+        let rows = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Empty,"))
+        let onTop = NSPredicate { _, _ in rows.allElementsBoundByIndex.contains(where: \.isHittable) }
+        wait(for: [expectation(for: onTop, evaluatedWith: nil)], timeout: 10)
+        rows.allElementsBoundByIndex.first(where: \.isHittable)?.tap()
         wait(for: [expectation(for: NSPredicate(format: "isEnabled == true"), evaluatedWith: moveHere)], timeout: 10)
         moveHere.tap()
         return moveHere
