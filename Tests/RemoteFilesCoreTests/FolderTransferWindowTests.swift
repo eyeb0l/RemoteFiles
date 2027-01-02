@@ -2382,6 +2382,25 @@ final class FolderTransferWindowTests: XCTestCase {
         XCTAssertLessThanOrEqual(after, 8)
     }
 
+    /// Wi-Fi can hold up a few replies at a time while the server keeps up.
+    func testUnevenRepliesKeepExtraWalks() async throws {
+        let server = WalkServer(folders: 400, holdingWalks: true) { $0 > 150 && $0 % 4 != 0 ? .milliseconds(150) : .milliseconds(40) }
+        let result = try await list(server) {
+            try await waitUntil("the uneven replies") {
+                await server.releaseWalks(upTo: 32)
+                return await server.listed.count > 230
+            }
+            await server.forgetPeaks()
+            try await waitUntil("every folder") {
+                await server.releaseWalks(upTo: 32)
+                return await server.listed.count == 401
+            }
+        }
+        XCTAssertEqual(result.state, .completed, result.message ?? "")
+        let after = await server.peakWalks
+        XCTAssertEqual(after, 32)
+    }
+
     func testARefusedFolderIsAskedForOnceMoreWithoutExtraWalks() async throws {
         // Without a known round trip there are only ever eight walks.
         let server = WalkServer(folders: 24, handles: 4, holdingWalks: true)
@@ -2422,16 +2441,22 @@ final class FolderTransferWindowTests: XCTestCase {
         XCTAssertEqual(most(window, idle: 5), 13, "Files come first")
         XCTAssertEqual(most(window, idle: -3), 8)
         XCTAssertEqual(most(window, limit: 2), 2, "A slow server may be allowed less")
+        reply(61, 7)
+        reply(45)
+        reply(61, 7)
+        XCTAssertEqual(most(window), 32, "A prompt reply between late ones means jitter, not a queue")
         reply(61)
         XCTAssertEqual(most(window), 20)
-        reply(61, 4)
+        reply(61, 8)
+        XCTAssertEqual(most(window), 14)
+        reply(61, 24)
         XCTAssertEqual(most(window), 8)
         // A longer route's allowance stops at 40 ms.
         var distant = FolderWalkWindow()
         distant.start((0..<5).map { _ in UUID() }, reads: 2)
         distant.answered([.milliseconds(340), .milliseconds(340)], trip: .milliseconds(300))
         XCTAssertEqual(most(distant), 10)
-        distant.answered([.milliseconds(341)], trip: .milliseconds(300))
+        distant.answered(Array(repeating: .milliseconds(341), count: 8), trip: .milliseconds(300))
         XCTAssertEqual(most(distant), 9)
     }
 
