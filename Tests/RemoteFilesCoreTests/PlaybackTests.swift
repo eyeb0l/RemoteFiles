@@ -750,15 +750,6 @@ private final class ElsewhereServer: Sendable {
         func layers(_ layer: CALayer) -> [CALayer] { [layer] + (layer.sublayers ?? []).flatMap(layers) }
         return layers(window.layer).contains { ($0 as? AVPlayerLayer)?.displayedReadOnlyPixelBuffer() != nil }
     }
-    /// SwiftUI describes its views only once something asks as a UI test does.
-    private func describeViews() throws {
-        let library = try XCTUnwrap(dlopen("/usr/lib/libAccessibility.dylib", RTLD_NOW)
-            ?? dlopen((ProcessInfo.processInfo.environment["IPHONE_SIMULATOR_ROOT"] ?? "") + "/usr/lib/libAccessibility.dylib", RTLD_NOW))
-        let get = unsafeBitCast(try XCTUnwrap(dlsym(library, "_AXSAutomationEnabled")), to: (@convention(c) () -> Int32).self)
-        let set = unsafeBitCast(try XCTUnwrap(dlsym(library, "_AXSSetAutomationEnabled")), to: (@convention(c) (Int32) -> Void).self)
-        let before = get()
-        set(1); addTeardownBlock { set(before) }
-    }
     /// What the screen says, and what can be pressed on it.
     private func described(_ shown: Shown) -> [NSObject] {
         func walk(_ object: NSObject, _ depth: Int) -> [NSObject] {

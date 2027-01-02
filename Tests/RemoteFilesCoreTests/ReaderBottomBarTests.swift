@@ -158,14 +158,7 @@ private struct ExternalModeFixture: View {
         let model = try AppModel(directory: temporaryURL(), fileService: replacement ?? service)
         model.metadata.connections = [profile]
         model.markConnected(profile.id)
-        // As in PlaybackTests, request SwiftUI's automation tree only for this hosted test.
-        let library = try XCTUnwrap(dlopen("/usr/lib/libAccessibility.dylib", RTLD_NOW)
-            ?? dlopen((ProcessInfo.processInfo.environment["IPHONE_SIMULATOR_ROOT"] ?? "") + "/usr/lib/libAccessibility.dylib", RTLD_NOW))
-        let get = unsafeBitCast(try XCTUnwrap(dlsym(library, "_AXSAutomationEnabled")), to: (@convention(c) () -> Int32).self)
-        let set = unsafeBitCast(try XCTUnwrap(dlsym(library, "_AXSSetAutomationEnabled")), to: (@convention(c) (Int32) -> Void).self)
-        let before = get()
-        set(1)
-        addTeardownBlock { set(before) }
+        try describeViews()
         return model
     }
 

@@ -92,16 +92,15 @@ struct FolderTransferPrompts: ViewModifier {
                 }
                 .ignoresSafeArea().coversKeyboardCommands()
             }
-            .alert(choice?.action ?? "", item: $choice) { transfer in
-                Button(transfer.action) {
+            .prompt($choice, title: \.action, message: \.message) { transfer in
+                [PromptAnswer(title: transfer.action) {
                     guard directory.utf8.elementsEqual(transfer.location.directory.utf8) else {
                         model.errorMessage = "The folder changed. Choose it again."
                         return
                     }
                     Task { await model.startFolderTransfer(transfer.request, to: transfer.location.target) }
-                }
-                Button("Cancel", role: .cancel) {}
-            } message: { Text($0.message) }
+                }, PromptAnswer(title: "Cancel", role: .cancel)]
+            }
             .onChange(of: model.isForeground) { _, foreground in
                 if !foreground { picking = nil; picked = nil; choice = nil }
             }

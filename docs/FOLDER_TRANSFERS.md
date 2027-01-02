@@ -53,10 +53,10 @@ Folders are listed only until they’re complete. Each group shows 100 items at 
 
 After a lost reply, **Retry** and **Resume** alone can’t accept an unconfirmed file or remove its temporary copy. **Review Unconfirmed Files…** uses local records to show the destination, names and how much the checks could read from the server.
 
-- **Check final file** compares every byte and checks modification times. An identical file can count as a verified match even if someone else wrote it. A temporary file must match in full before removal.
+- **Check final file** compares every byte, and checks that modification times don’t change meanwhile. An identical file can count as a verified match even if someone else wrote it. A temporary file must match in full before removal.
 - **Temporary file only** requires the final name to be free. Even an identical final file blocks recovery. A temporary file can be empty or shorter. Every byte must match the start of the protected copy before removal.
 
-If you agree, turn on the switch and tap **Check Files and Continue Upload**. Consent covers one attempt. Failed checks block recovery. Sending remaining files after confirmation requires hard links at the destination.
+If you agree, turn on **I agree** and tap **Check Files and Continue Upload**. Consent covers one attempt. Failed checks block recovery. Sending remaining files after confirmation requires hard links at the destination.
 
 ## Storage and limits
 

@@ -21,21 +21,21 @@ extension FolderUploadConfirmation {
         return lines.joined(separator: "\n")
     }
     var readLimit: String {
-        "These checks can read up to \(reviewSize(review.maximumReadBytes)) of file contents from the server in total, including a check for file growth."
+        "The checks can read up to \(reviewSize(review.maximumReadBytes)) of these files from the server in total, including a check for file growth. If too many files are open at once, some may be read again."
     }
     var checksFinals: Bool { review.entries.contains(where: \.canAcceptFinal) }
     var checksTemporaryPrefixes: Bool { review.entries.contains { !$0.canAcceptFinal } }
-    static let finalCheck = "For “Check final file”, RemoteFiles checks modification times and compares every byte with the protected copy before counting an identical final file. A temporary file must also match in full before removal."
-    static let prefixCheck = "For “Temporary file only”, any existing final file blocks recovery, even if identical. The temporary file can be empty or shorter. Every byte must match the beginning of the protected copy before removal."
-    static let consequence = "Different, unexpected or unverifiable files stay untouched and block recovery. Resending requires the server to create a new file without replacing anything. The server may refuse cleanup or resending."
+    static let finalCheck = "“Check final file”: RemoteFiles compares every byte with the protected copy and checks that modification times don’t change meanwhile. An identical final file counts as a verified match. A temporary file must also match in full before it’s removed."
+    static let prefixCheck = "“Temporary file only”: any existing final file blocks recovery, even if identical. The temporary file can be empty or shorter. Every byte must match the start of the protected copy before it’s removed."
+    static let consequence = "Anything different, unexpected or impossible to check stays untouched and blocks recovery. The server may refuse cleanup or resending. A file sent again gets its final name only if the server can do that without replacing anything. Otherwise that file isn’t uploaded, and sending it can leave a new temporary file."
     var consent: String {
         guard checksFinals else {
-            return "I agree to remove only the listed temporary files that match the beginning of the protected copies. No existing final file will count."
+            return "I agree to remove only the listed temporary files that match the start of the protected copies. No existing final file will count."
         }
         if checksTemporaryPrefixes {
-            return "I agree to count identical files marked “Check final file” even if someone else wrote them, and to remove only the listed temporary files that match in full or, for “Temporary file only”, match the beginning of the protected copy."
+            return "I agree to count identical files marked “Check final file”, even if someone else wrote them, and to remove only the listed temporary files that match in full or, for “Temporary file only”, match the start of the protected copy."
         }
-        return "I agree to count identical files even if someone else wrote them, and to remove only the listed temporary files that match the protected copies."
+        return "I agree to count identical files, even if someone else wrote them, and to remove only the listed temporary files that match the protected copies in full."
     }
     var confirmationHint: String {
         checksFinals
@@ -46,8 +46,8 @@ extension FolderUploadConfirmation {
 
 extension FolderUploadReview.Entry {
     var scopeLabel: String { canAcceptFinal ? "Check final file" : "Temporary file only" }
-    var finalLabel: String { canAcceptFinal ? "Final file" : "Final file must be absent" }
-    var temporaryLabel: String { canAcceptFinal ? "Temporary file, full match required" : "Temporary file, matching prefix only" }
+    var finalLabel: String { canAcceptFinal ? "Final file" : "Final name, must be free" }
+    var temporaryLabel: String { canAcceptFinal ? "Temporary file, must match in full" : "Temporary file, must match from the start" }
     var reviewLabel: String {
         "\(scopeLabel). Protected copy, \(reviewSize(size)). \(finalLabel), \(path). \(temporaryLabel), \(temporaryPath)"
     }
@@ -130,11 +130,13 @@ struct FolderUploadReviewView: View {
                     Text("All names are relative to the upload destination.")
                 }
                 Section {
-                    Toggle(isOn: $accepted) {
-                        Text(value.consent).lineLimit(nil).fixedSize(horizontal: false, vertical: true)
-                    }
-                    .accessibilityIdentifier("upload-review-consent")
-                    .disabled(submitting)
+                    // The switch says all of it to VoiceOver, so that nobody can agree without hearing it.
+                    Text(value.consent).lineLimit(nil).fixedSize(horizontal: false, vertical: true).accessibilityHidden(true)
+                    Toggle("I agree", isOn: $accepted)
+                        .accessibilityLabel(value.consent)
+                        .accessibilityInputLabels(["I agree"])
+                        .accessibilityIdentifier("upload-review-consent")
+                        .disabled(submitting)
                     if submitting {
                         ProgressView("Checking connection…")
                     } else {

@@ -3035,15 +3035,18 @@ private actor FolderControlService: FolderTransferService {
         XCTAssertFalse(page.checksTemporaryPrefixes)
         XCTAssertEqual(page.review.maximumReadBytes, 28)
         XCTAssertTrue(page.readLimit.contains("check for file growth"))
+        XCTAssertTrue(page.readLimit.contains("some may be read again"))
         XCTAssertTrue(page.consent.contains("even if someone else wrote them"))
-        XCTAssertTrue(page.consent.contains("only the listed temporary files that match"))
-        XCTAssertTrue(FolderUploadConfirmation.finalCheck.contains("modification times"))
-        XCTAssertTrue(FolderUploadConfirmation.finalCheck.contains("every byte"))
+        XCTAssertTrue(page.consent.contains("only the listed temporary files that match the protected copies in full"))
+        // Times are only checked for changes. Setting them on an upload is best effort, so they needn't match the copy's.
+        XCTAssertTrue(FolderUploadConfirmation.finalCheck.contains("modification times don’t change meanwhile"))
+        XCTAssertTrue(FolderUploadConfirmation.finalCheck.contains("compares every byte with the protected copy"))
+        XCTAssertTrue(FolderUploadConfirmation.finalCheck.contains("counts as a verified match"))
         XCTAssertEqual(page.review.entries.map { Data($0.path.utf8) }, review.entries.map { Data($0.path.utf8) })
         XCTAssertEqual(Set(page.review.entries.map(\.temporaryPath)).count, 2)
         XCTAssertTrue(page.review.entries.allSatisfy { $0.temporaryPath.hasPrefix("Plans/.") })
         for entry in page.review.entries {
-            let label = "Check final file. Protected copy, \(entry.size.formatted()) bytes. Final file, \(entry.path). Temporary file, full match required, \(entry.temporaryPath)"
+            let label = "Check final file. Protected copy, \(entry.size.formatted()) bytes. Final file, \(entry.path). Temporary file, must match in full, \(entry.temporaryPath)"
             XCTAssertTrue(entry.reviewLabel.utf8.elementsEqual(label.utf8))
         }
         await model.confirmFolderUpload(review.id, acceptingMatches: false)
@@ -3067,6 +3070,19 @@ private actor FolderControlService: FolderTransferService {
         XCTAssertEqual(model.folderTransferNotice, item)
     }
 
+    func testTheReviewSwitchSaysAllOfItsConsent() async throws {
+        try describeViews()
+        let queue = FolderQueueFixture(), model = try window(queue)
+        let (item, _) = try await pendingReview(queue, in: model)
+        await model.reviewFolderUpload(item)
+        let page = try XCTUnwrap(model.folderUploadReview?.confirmation)
+        let screen = try TestWindow.show(FolderUploadReviewView(model: model, value: page), width: 375, height: 2000)
+        defer { screen.close() }
+        try await waitUntil("the consent switch") {
+            screen.spoken.contains { $0.accessibilityLabel == page.consent && $0.accessibilityTraits.contains(.toggleButton) }
+        }
+    }
+
     func testTemporaryOnlyReviewCanRemoveAMatchingPrefixButNeverAcceptAFinal() async throws {
         let queue = FolderQueueFixture(), model = try window(queue)
         let (item, original) = try await pendingReview(queue, in: model)
@@ -3080,7 +3096,7 @@ private actor FolderControlService: FolderTransferService {
         XCTAssertTrue(page.checksTemporaryPrefixes)
         XCTAssertEqual(page.review.maximumReadBytes, 14)
         XCTAssertTrue(page.readLimit.contains("\(page.review.maximumReadBytes.formatted()) bytes"))
-        XCTAssertTrue(page.consent.contains("match the beginning"))
+        XCTAssertTrue(page.consent.contains("match the start"))
         XCTAssertTrue(page.consent.contains("No existing final file will count"))
         XCTAssertFalse(page.consent.contains("count identical files"))
         XCTAssertTrue(page.confirmationHint.contains("never accepted"))
@@ -3088,8 +3104,10 @@ private actor FolderControlService: FolderTransferService {
         XCTAssertTrue(FolderUploadConfirmation.prefixCheck.contains("even if identical"))
         XCTAssertTrue(FolderUploadConfirmation.consequence.contains("without replacing"))
         XCTAssertTrue(FolderUploadConfirmation.consequence.contains("may refuse cleanup or resending"))
+        // A server can offer hard links and still refuse one after the whole file has been sent.
+        XCTAssertTrue(FolderUploadConfirmation.consequence.contains("can leave a new temporary file"))
         for entry in page.review.entries {
-            let label = "Temporary file only. Protected copy, \(entry.size.formatted()) bytes. Final file must be absent, \(entry.path). Temporary file, matching prefix only, \(entry.temporaryPath)"
+            let label = "Temporary file only. Protected copy, \(entry.size.formatted()) bytes. Final name, must be free, \(entry.path). Temporary file, must match from the start, \(entry.temporaryPath)"
             XCTAssertTrue(entry.reviewLabel.utf8.elementsEqual(label.utf8))
         }
         await model.confirmFolderUpload(page.id, acceptingMatches: true)
@@ -3111,8 +3129,8 @@ private actor FolderControlService: FolderTransferService {
         XCTAssertEqual(page.review.maximumReadBytes, 20)
         XCTAssertTrue(page.readLimit.contains("\(page.review.maximumReadBytes.formatted()) bytes"))
         XCTAssertEqual(page.review.entries.map(\.scopeLabel), ["Check final file", "Temporary file only"])
-        XCTAssertTrue(page.consent.contains("marked “Check final file” even if someone else wrote them"))
-        XCTAssertTrue(page.consent.contains("for “Temporary file only”, match the beginning"))
+        XCTAssertTrue(page.consent.contains("marked “Check final file”, even if someone else wrote them"))
+        XCTAssertTrue(page.consent.contains("for “Temporary file only”, match the start"))
         await model.confirmFolderUpload(page.id, acceptingMatches: true)
         guard case .recover(let submitted) = queue.requests.first else { return XCTFail("Missing mixed review") }
         XCTAssertEqual(submitted.entries.map(\.canAcceptFinal), [true, false])

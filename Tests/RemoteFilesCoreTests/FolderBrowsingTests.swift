@@ -846,15 +846,6 @@ private actor FolderCheckService: FakeFileService, BackgroundFolderListing {
     private let saved = DirectorySnapshot(path: "/p", entries: [.init(name: "old", path: "/p/old", kind: .file)])
     private let date = Date.now.addingTimeInterval(-180)
 
-    /// As in PlaybackTests, ask SwiftUI to expose the same elements as it does to UI automation.
-    private func describeViews() throws {
-        let library = try XCTUnwrap(dlopen("/usr/lib/libAccessibility.dylib", RTLD_NOW)
-            ?? dlopen((ProcessInfo.processInfo.environment["IPHONE_SIMULATOR_ROOT"] ?? "") + "/usr/lib/libAccessibility.dylib", RTLD_NOW))
-        let get = unsafeBitCast(try XCTUnwrap(dlsym(library, "_AXSAutomationEnabled")), to: (@convention(c) () -> Int32).self)
-        let set = unsafeBitCast(try XCTUnwrap(dlsym(library, "_AXSSetAutomationEnabled")), to: (@convention(c) (Int32) -> Void).self)
-        let before = get()
-        set(1); addTeardownBlock { set(before) }
-    }
     private func elements(_ window: UIWindow) -> [NSObject] {
         var visited = Set<ObjectIdentifier>()
         func walk(_ object: NSObject) -> [NSObject] {
