@@ -855,6 +855,7 @@ final class FolderTransferManagerTests: XCTestCase {
         XCTAssertEqual(failed.completedFiles, 0)
         let rejected = try member("changed", in: locations)
         XCTAssertEqual(rejected.state, .failed)
+        XCTAssertEqual(rejected.problem, "This file changed on the server after the folder was listed. If Retry doesn’t work, start a new folder transfer to get the current version.")
         XCTAssertNil(rejected.versionSize)
         XCTAssertNil(rejected.versionDate)
         XCTAssertFalse(files.fileExists(atPath: locations.partial(rejected).path))
@@ -1106,7 +1107,7 @@ final class FolderTransferManagerTests: XCTestCase {
         XCTAssertEqual(failed.completedFiles, 1)
         let revoked = try member("a", in: locations)
         XCTAssertEqual(revoked.state, .failed)
-        XCTAssertEqual(revoked.problem, RemoteResourceError.changed.localizedDescription)
+        XCTAssertEqual(revoked.problem, FolderTransferWorker.changedSource)
         XCTAssertNil(revoked.versionSize)
         XCTAssertNil(revoked.versionDate)
         XCTAssertFalse(files.fileExists(atPath: published.path))
@@ -1601,7 +1602,7 @@ final class FolderTransferManagerTests: XCTestCase {
         XCTAssertEqual(stopped.state, .failed)
         XCTAssertEqual(stopped.completedFiles, 2)
         XCTAssertEqual(stopped.bytes, 4)
-        XCTAssertEqual(stopped.failed, 1)
+        XCTAssertEqual(stopped.failed, 0)
         XCTAssertEqual(stopped.awaitingConfirmation, 1)
         let reopened = try manager(directory)
         XCTAssertEqual(reopened.items.first, stopped)
@@ -1769,7 +1770,7 @@ final class FolderTransferManagerTests: XCTestCase {
             let reopened = try XCTUnwrap(restored.items.first)
             for snapshot in [stopped, reopened] {
                 XCTAssertEqual(snapshot.state, .paused)
-                XCTAssertEqual(snapshot.failed, refused ? 1 : 0)
+                XCTAssertEqual(snapshot.failed, 0)
                 XCTAssertEqual(snapshot.awaitingConfirmation, 1)
                 XCTAssertEqual(snapshot.completedFiles, 0)
                 XCTAssertEqual(snapshot.bytes, 0)
@@ -1817,7 +1818,7 @@ final class FolderTransferManagerTests: XCTestCase {
             try store.close()
             XCTAssertEqual(row.state, .writing)
             XCTAssertEqual(row.problem, refused ? RemoteUploadError.refused.localizedDescription : nil)
-            XCTAssertEqual(totals.failed, refused ? 1 : 0)
+            XCTAssertEqual(totals.failed, 0)
             XCTAssertEqual(totals.publishing, 1)
             XCTAssertEqual(totals.completedFiles, 0)
             XCTAssertEqual(totals.completedBytes, 0)
@@ -1954,6 +1955,48 @@ final class FolderTransferManagerTests: XCTestCase {
         XCTAssertEqual(result.awaitingConfirmation, 0)
     }
 
+    func testARefusedRequestHeldBesideFinishedFilesNeitherStopsTheUploadNorCountsAsFailed() async throws {
+        for (phase, call) in [(FolderServer.Interruption.fallback, FolderServer.Call.fallback("refused")),
+                              (.pipelinedWrite(refused: true, beforeDrain: true), .writesQueued("refused"))] {
+            let directory = temporaryURL(), source = try temporaryFolder(), item = try job(.upload)
+            let locations = FolderLocal(root: directory, job: item)
+            let queue = try manager(directory)
+            let server = FolderServer(locations, holding: [call, .put("first"), .put("second")])
+            for name in ["refused", "first", "second"] { try Data([1, 2]).write(to: source.appendingPathComponent(name)) }
+            await server.interruptOnce("refused", at: phase)
+            try start(item, source: source, in: queue, service: server)
+            for held in [call, .put("first"), .put("second")] { try await waitFor(held, on: server, in: queue) }
+            // The refusal is saved, but not yet followed by another intent. The first completion is always reported.
+            let refusal = try await saved("refused", in: locations)
+            XCTAssertEqual(refusal.state, .writing)
+            XCTAssertNotNil(refusal.problem)
+            await server.unblock(.put("first"))
+            try await waitUntil { queue.items.first?.completedFiles == 1 || queue.activeID == nil }
+            let running = try XCTUnwrap(queue.items.first)
+            XCTAssertEqual(queue.activeID, item.id, running.message ?? "")
+            XCTAssertEqual(running.state, .running)
+            XCTAssertEqual(running.completedFiles, 1)
+            XCTAssertEqual(running.failed, 0)
+
+            queue.pause(item.id)
+            await server.releaseAll()
+            let stopped = try await drained(queue, item.id)
+            XCTAssertEqual(stopped.state, .paused, stopped.message ?? "")
+            XCTAssertEqual([stopped.files, stopped.completedFiles, stopped.failed, stopped.awaitingConfirmation], [3, 1, 0, 1])
+            XCTAssertEqual(try manager(directory).items, [stopped])
+            XCTAssertEqual(try member("refused", in: locations).state, .writing)
+        }
+    }
+
+    /// Reads a copy, and leaves the running worker's journal alone.
+    private func saved(_ path: String, in locations: FolderLocal) async throws -> FolderMember {
+        let snapshot = temporaryURL()
+        try files.copyItem(at: locations.ledger, to: snapshot)
+        let store = try FolderLedger(directory: snapshot, create: false)
+        defer { try? store.close() }
+        return try XCTUnwrap(store.member(path: path))
+    }
+
     func testCorrelatedBadMessageIsADefiniteRefusalUnlikeAConnectionFailure() async throws {
         let events = LockedList<FolderMember.State>()
         let attempt = FolderUploadAttempt(requiresExclusivePublication: false,
@@ -2020,7 +2063,7 @@ final class FolderTransferManagerTests: XCTestCase {
             let stopped = try await drained(queue, item.id)
             XCTAssertEqual(stopped.awaitingConfirmation, 1)
             XCTAssertEqual(stopped.completedFiles, 0)
-            if phase != .lostOpen { XCTAssertEqual(stopped.failed, 1) }
+            XCTAssertEqual(stopped.failed, 0)
             XCTAssertEqual(try member("sent", in: locations).state, .writing)
             let restored = try manager(directory)
             let review = try await restored.reviewUpload(item.id)
@@ -4546,5 +4589,328 @@ extension FolderTransferManagerTests {
         other.skipped = 1
         XCTAssertFalse(finished.hasSameResult(as: other))
         XCTAssertFalse(finished.hasSameResult(as: failed))
+    }
+}
+
+// MARK: - Results
+
+extension FolderTransferManagerTests {
+    /// Every row of a group, whose number must match its count.
+    private func rows(_ group: FolderTransferResult.Group, of id: UUID, in queue: FolderTransferManager,
+                      file: StaticString = #filePath, line: UInt = #line) async throws -> [FolderTransferResult] {
+        var rows: [FolderTransferResult] = [], cursor: Int64? = 0
+        while let after = cursor {
+            let page = try await queue.results(id, in: group, after: after)
+            rows += page.rows
+            cursor = page.next
+            if cursor == nil { XCTAssertEqual(page.counts[group], rows.count, "\(group)", file: file, line: line) }
+        }
+        return rows
+    }
+
+    private func paths(of id: UUID, in queue: FolderTransferManager) async throws -> [FolderTransferResult.Group: [String]] {
+        var result: [FolderTransferResult.Group: [String]] = [:]
+        for group in FolderTransferResult.Group.allCases where group != .skipped {
+            let found = try await rows(group, of: id, in: queue).map(\.path)
+            if !found.isEmpty { result[group] = found.sorted() }
+        }
+        return result
+    }
+
+    /// An upload with a completed file, a refused one, a refused folder and a file whose publication has no reply.
+    private func mixedUpload(in directory: URL) async throws -> (FolderTransferManager, FolderTransfer, FolderServer) {
+        let source = try temporaryFolder(), item = try job(.upload)
+        try files.createDirectory(at: source.appendingPathComponent("blocked"), withIntermediateDirectories: false)
+        for name in ["blocked/inside", "denied", "done", "lost"] { try Data([1, 2]).write(to: source.appendingPathComponent(name)) }
+        try files.createSymbolicLink(atPath: source.appendingPathComponent("link").path, withDestinationPath: "done")
+        let server = FolderServer(FolderLocal(root: directory, job: item), holding: [.put("lost")],
+                                  refusing: [.create("blocked"), .put("denied")])
+        await server.loseReply(for: "lost")
+        let queue = try manager(directory)
+        try start(item, source: source, in: queue, service: server)
+        try await waitFor(.put("lost"), on: server, in: queue)
+        try await waitUntil { await server.calls.contains(.published("done")) }
+        try await waitUntil { queue.items.first?.failed == 2 && queue.items.first?.completedFiles == 1 }
+        await server.unblock(.put("lost"))
+        return (queue, try await drained(queue, item.id), server)
+    }
+
+    func testAStoppedUploadListsEachFileOnceAndOffersRetryFailedOnlyAfterReview() async throws {
+        let directory = temporaryURL()
+        let (queue, stopped, server) = try await mixedUpload(in: directory)
+        XCTAssertEqual([stopped.completedFiles, stopped.failed, stopped.awaitingConfirmation, stopped.skipped], [1, 2, 1, 1])
+        let listed = try await paths(of: stopped.id, in: queue)
+        XCTAssertEqual(listed, [.failed: ["blocked", "denied"], .unconfirmed: ["lost"], .notFinished: ["blocked/inside"],
+                                .completed: ["done"]])
+        let counts = try await queue.results(stopped.id).counts
+        XCTAssertEqual(counts, .init(failed: 2, unconfirmed: 1, skipped: 1, notFinished: 1, completed: 1))
+        let failed = try await queue.results(stopped.id, in: .failed)
+        XCTAssertFalse(failed.isLive)
+        XCTAssertEqual(failed.rows.map(\.isFolder).filter { $0 }.count, 1)
+        XCTAssertTrue(failed.rows.allSatisfy { $0.reason?.isEmpty == false && !$0.inFlight })
+
+        // Nothing else can be sent while a file is unconfirmed.
+        XCTAssertTrue(stopped.canRetry)
+        XCTAssertFalse(stopped.canRetryFailed)
+        let review = try await queue.reviewUpload(stopped.id)
+        try start(stopped, in: queue, service: server, review: review)
+        let reviewed = try await drained(queue, stopped.id)
+        XCTAssertEqual([reviewed.completedFiles, reviewed.failed, reviewed.awaitingConfirmation], [2, 2, 0])
+        XCTAssertTrue(reviewed.canRetryFailed)
+        await server.allowRetry()
+        let before = await server.calls.count
+        try start(reviewed, in: queue, service: server)
+        let finished = try await drained(queue, stopped.id)
+        XCTAssertEqual(finished.state, .completed, finished.message ?? "")
+        XCTAssertFalse(finished.canRetryFailed)
+        let sent = await server.calls.dropFirst(before).filter(\.createsOrWrites)
+        XCTAssertEqual(Set(sent), [.create("blocked"), .establish("blocked"), .put("blocked/inside"), .put("denied")])
+        XCTAssertEqual(sent.count, 4)
+        let completed = try await paths(of: stopped.id, in: queue)
+        XCTAssertEqual(completed, [.completed: ["blocked/inside", "denied", "done", "lost"]])
+    }
+
+    func testARunningUploadListsEveryFileItCanStillFinishAsNotFinishedWithoutACommit() async throws {
+        let directory = temporaryURL(), source = try temporaryFolder(), item = try job(.upload)
+        let locations = FolderLocal(root: directory, job: item), queue = try manager(directory)
+        // Held before its first intent, while writing, after a refused hard link and while its final name is unanswered.
+        let held: [FolderServer.Call] = [.put("started"), .wrote("writing"), .fallback("refused"), .published("naming")]
+        let server = FolderServer(locations, holding: Set(held))
+        for name in ["started", "writing", "refused", "naming", "done", "denied"] {
+            try Data([1, 2]).write(to: source.appendingPathComponent(name))
+        }
+        await server.interruptOnce("writing", at: .closeDenied)
+        await server.interruptOnce("refused", at: .fallback)
+        await server.interruptOnce("denied", at: .openDenied)
+        try start(item, source: source, in: queue, service: server)
+        for call in held { try await waitFor(call, on: server, in: queue) }
+        try await waitUntil { queue.items.first?.failed == 1 && queue.items.first?.completedFiles == 1 }
+        // SQLite counts every committed change in the file's header.
+        let database = locations.ledger.appendingPathComponent("members.sqlite")
+        func changeCounter() throws -> Data { try Data(contentsOf: database).subdata(in: 24..<28) }
+        let before = try changeCounter()
+        for _ in 0..<20 {
+            let listed = try await paths(of: item.id, in: queue)
+            XCTAssertEqual(listed, [.failed: ["denied"], .notFinished: ["naming", "refused", "started", "writing"], .completed: ["done"]])
+        }
+        let moving = try await queue.results(item.id, in: .notFinished)
+        XCTAssertTrue(moving.isLive)
+        XCTAssertTrue(moving.rows.allSatisfy(\.inFlight))
+        XCTAssertEqual(try changeCounter(), before)
+        XCTAssertEqual(queue.openResults, [:], "A second connection could make a commit fail")
+        XCTAssertEqual(queue.activeID, item.id)
+        // Every other file finishes. Only the refused CLOSE leaves one to review.
+        for call in held where call != .wrote("writing") { await server.unblock(call) }
+        try await waitUntil { await server.calls.contains(.published("started")) }
+        try await waitUntil { await server.calls.contains(.published("refused")) }
+        await server.unblock(.wrote("writing"))
+        let stopped = try await drained(queue, item.id)
+        XCTAssertEqual([stopped.completedFiles, stopped.failed, stopped.awaitingConfirmation], [4, 1, 1])
+        let listed = try await paths(of: item.id, in: queue)
+        XCTAssertEqual(listed, [.failed: ["denied"], .unconfirmed: ["writing"], .completed: ["done", "naming", "refused", "started"]])
+    }
+
+    func testAJobReadWhileItRunsStillCompletes() async throws {
+        let directory = temporaryURL(), source = try temporaryFolder(), item = try job(.upload)
+        for index in 0..<300 { try Data([1]).write(to: source.appendingPathComponent("file-\(index)")) }
+        let queue = try manager(directory), server = FolderServer(FolderLocal(root: directory, job: item))
+        try start(item, source: source, in: queue, service: server)
+        try await waitUntil { queue.items.first?.hasResults == true }
+        var reads = 0
+        while queue.activeID != nil {
+            let page = try await queue.results(item.id, in: .notFinished)
+            // The chosen folder is listed too until it exists on the server.
+            XCTAssertTrue((300...301).contains(page.counts.notFinished + page.counts.completed), "\(page.counts)")
+            reads += 1
+            try await Task.sleep(for: .milliseconds(1))
+        }
+        XCTAssertGreaterThan(reads, 0)
+        let completed = try await drained(queue, item.id)
+        XCTAssertEqual(completed.state, .completed, completed.message ?? "")
+        XCTAssertEqual(completed.completedFiles, 300)
+    }
+
+    func testEveryOtherUseOfTheLedgerWaitsForAnOpenOrHalfOpenReader() async throws {
+        enum Use: CaseIterable { case retry, review, recover, remove }
+        for use in Use.allCases {
+            for halfOpen in [true, false] {
+                let directory = temporaryURL()
+                let (queue, stopped, server) = try await mixedUpload(in: directory)
+                let locations = FolderLocal(root: directory, job: stopped)
+                let review = use == .recover ? try await queue.reviewUpload(stopped.id) : nil
+                let opened = expectation(description: "The reader has the ledger open")
+                let release = XCTestExpectation(description: "Let the reader go on")
+                if halfOpen {
+                    queue.didOpenResults = {
+                        opened.fulfill()
+                        let result = await XCTWaiter.fulfillment(of: [release], timeout: 30)
+                        XCTAssertEqual(result, .completed)
+                    }
+                } else { opened.fulfill() }
+                let reading = Task { try await queue.results(stopped.id, in: .failed) }
+                await fulfillment(of: [opened], timeout: 10)
+                if !halfOpen { _ = try await reading.value }
+                XCTAssertNotNil(queue.openResults[stopped.id])
+                queue.didOpenResults = nil
+                let before = await server.calls.count
+                var reviewing: Task<FolderUploadReview, Error>?
+                switch use {
+                case .retry: try start(stopped, in: queue, service: server)
+                case .review: reviewing = Task { try await queue.reviewUpload(stopped.id) }
+                case .recover: try start(stopped, in: queue, service: server, review: review)
+                case .remove: try queue.remove(stopped.id)
+                }
+                try await waitUntil("the reader to be taken") { queue.openResults.isEmpty }
+                if halfOpen {
+                    try await Task.sleep(for: .milliseconds(100))
+                    let calls = await server.calls.count
+                    XCTAssertEqual(calls, before, "\(use) went ahead of the reader")
+                    XCTAssertTrue(files.fileExists(atPath: locations.ledger.path), "\(use)")
+                    release.fulfill()
+                }
+                switch use {
+                case .retry, .recover:
+                    let result = try await drained(queue, stopped.id)
+                    // An ordinary Retry can't get past the unconfirmed file, and a busy ledger would say so instead.
+                    XCTAssertEqual(result.awaitingConfirmation, use == .retry ? 1 : 0, result.message ?? "")
+                    XCTAssertFalse(result.message?.contains("SQLite") == true, result.message ?? "")
+                case .review:
+                    let entries = try await XCTUnwrap(reviewing).value.entries
+                    XCTAssertEqual(entries.map(\.path), ["lost"])
+                case .remove:
+                    try await waitUntil { queue.items.isEmpty }
+                    XCTAssertFalse(files.fileExists(atPath: locations.directory.path))
+                }
+                // A page that was still on its way is read again from whatever came next.
+                let late = await reading.result
+                if use == .remove, halfOpen { XCTAssertThrowsError(try late.get()) } else { XCTAssertNoThrow(try late.get()) }
+                queue.closeResults(stopped.id)
+            }
+        }
+    }
+
+    func testResultsStayOpenUntilTheirScreenOrTheLastWindowClosesAndOpenAgain() async throws {
+        let directory = try temporaryFolder()
+        let (first, _) = try downloadCheckpoint(in: directory)
+        let (second, _) = try downloadCheckpoint(in: directory)
+        try save([first, second], in: directory)
+        let queue = try FolderTransferManager(directory: directory), window = UUID()
+        queue.setForeground(true, sceneID: window)
+        let done = try await rows(.completed, of: first.id, in: queue)
+        XCTAssertEqual(done.map(\.path), ["file"])
+        XCTAssertNotNil(queue.openResults[first.id])
+        let nonce = queue.openResults[first.id]
+        _ = try await queue.results(first.id)
+        XCTAssertEqual(queue.openResults[first.id], nonce, "The ledger is validated once while its results stay open")
+        _ = try await queue.results(second.id)
+        XCTAssertNotNil(queue.openResults[second.id])
+        queue.closeResults(first.id)
+        XCTAssertEqual(Array(queue.openResults.keys), [second.id])
+        queue.closeResults(second.id)
+        XCTAssertEqual(queue.openResults, [:])
+        _ = try await queue.results(first.id)
+        queue.removeScene(window)
+        XCTAssertEqual(queue.openResults, [:])
+        do { _ = try await queue.results(first.id); XCTFail("No window is in the foreground") }
+        catch FolderTransferFailure.unavailable {}
+        queue.setForeground(true, sceneID: window)
+        let again = try await rows(.completed, of: first.id, in: queue)
+        XCTAssertEqual(again.map(\.id), done.map(\.id))
+    }
+
+    func testTwoWindowsReadTheResultsOfDifferentJobsAtOnce() async throws {
+        let directory = try temporaryFolder()
+        let (first, _) = try downloadCheckpoint(in: directory)
+        let (second, _) = try downloadCheckpoint(in: directory)
+        try save([first, second], in: directory)
+        let queue = try manager(directory)
+        let opened = expectation(description: "The first job's ledger is open")
+        let release = XCTestExpectation(description: "The second job's results were read")
+        queue.didOpenResults = {
+            opened.fulfill()
+            let result = await XCTWaiter.fulfillment(of: [release], timeout: 10)
+            XCTAssertEqual(result, .completed, "One job's results waited for the other's")
+        }
+        let reading = Task { try await queue.results(first.id, in: .completed) }
+        await fulfillment(of: [opened], timeout: 10)
+        queue.didOpenResults = nil
+        let nonce = try XCTUnwrap(queue.openResults[first.id])
+        let other = try await queue.results(second.id, in: .completed)
+        release.fulfill()
+        let page = try await reading.value
+        XCTAssertEqual([page, other].map { $0.rows.map(\.path) }, [["file"], ["file"]])
+        XCTAssertEqual(queue.openResults[first.id], nonce, "The other window must not take this job's ledger")
+        XCTAssertEqual(Set(queue.openResults.keys), [first.id, second.id])
+    }
+
+    func testReadingResultsCorrectsARowThatIsOlderThanItsLedger() async throws {
+        let directory = temporaryURL()
+        let (_, stopped, server) = try await mixedUpload(in: directory)
+        // A live row leaves out unconfirmed files, and can be the last one saved before iOS ends the app.
+        var stale = stopped
+        stale.unacknowledged = nil
+        stale.completedFiles = 0
+        stale.bytes = 0
+        try save([stale], in: directory, revision: 1_000)
+        let reopened = try manager(directory)
+        let before = try XCTUnwrap(reopened.items.first)
+        XCTAssertEqual(before.awaitingConfirmation, 0)
+        XCTAssertTrue(before.canRetryFailed)
+        let counts = try await reopened.results(stopped.id).counts
+        let after = try XCTUnwrap(reopened.items.first)
+        XCTAssertEqual([after.awaitingConfirmation, after.failed, after.completedFiles], [counts.unconfirmed, counts.failed, counts.completed])
+        XCTAssertFalse(after.canRetryFailed, "The unconfirmed file must be reviewed first")
+        XCTAssertEqual(after, stopped)
+        _ = try await reopened.results(stopped.id)
+        XCTAssertEqual(reopened.items.first, after)
+        // A retry that can't be saved changes the row while its reader stays open.
+        reopened.writeList = { _, _ in throw POSIXError(.ENOSPC) }
+        XCTAssertThrowsError(try start(stopped, in: reopened, service: server))
+        let refused = try XCTUnwrap(reopened.items.first)
+        XCTAssertNotEqual(refused.message, after.message)
+        XCTAssertNotNil(reopened.openResults[stopped.id])
+        _ = try await reopened.results(stopped.id)
+        XCTAssertEqual(reopened.items.first, refused, "Only the counts come from the ledger")
+        let review = try await reopened.reviewUpload(stopped.id)
+        XCTAssertEqual(review.entries.map(\.path), ["lost"])
+    }
+
+    func testAnUploadWithoutItsCopyStillHasResults() async throws {
+        let directory = temporaryURL(), source = try temporaryFolder(), item = try job(.upload)
+        try Data([1]).write(to: source.appendingPathComponent("sent"))
+        let locations = FolderLocal(root: directory, job: item), queue = try manager(directory)
+        try start(item, source: source, in: queue, service: FolderServer(locations))
+        _ = try await drained(queue, item.id)
+        _ = try await released(item.id, in: queue)
+        XCTAssertFalse(files.fileExists(atPath: locations.contents.path))
+        let listed = try await paths(of: item.id, in: try manager(directory))
+        XCTAssertEqual(listed, [.completed: ["sent"]])
+    }
+
+    func testADamagedMissingOrUnreadableLedgerIsAnErrorUntilItCanBeReadAgain() async throws {
+        let directory = try temporaryFolder()
+        let (item, locations) = try downloadCheckpoint(in: directory)
+        try save([item], in: directory)
+        let queue = try manager(directory)
+        let database = locations.ledger.appendingPathComponent("members.sqlite"), original = try Data(contentsOf: database)
+        func expectError(_ state: String) async {
+            for group in [nil, FolderTransferResult.Group.failed] {
+                do { _ = try await queue.results(item.id, in: group); XCTFail("No error for a \(state) ledger") }
+                catch { XCTAssertFalse(error is CancellationError, state) }
+            }
+        }
+        try original.prefix(4096).write(to: database)
+        await expectError("damaged")
+        try files.removeItem(at: database)
+        await expectError("missing")
+        try original.write(to: database)
+        try editLedger(locations, "DELETE FROM members WHERE path='file'")
+        await expectError("shortened")
+        try original.write(to: database)
+        let listed = try await paths(of: item.id, in: queue)
+        XCTAssertEqual(listed, [.completed: ["file"]])
+        var unprepared = item
+        unprepared.prepared = false
+        XCTAssertFalse(unprepared.hasResults)
     }
 }

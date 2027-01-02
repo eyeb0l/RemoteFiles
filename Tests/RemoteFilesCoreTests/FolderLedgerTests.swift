@@ -129,6 +129,107 @@ final class FolderLedgerTests: XCTestCase {
         XCTAssertEqual(next.changes, 1)
     }
 
+    func testATemporaryUploadWithAReasonIsUnconfirmedAndNotAlsoFailed() throws {
+        let ledger = try FolderLedger(directory: directory, create: true)
+        var file = FolderMember(path: "sent", kind: .file, size: 2, state: .writing, problem: "Refused", versionSize: 2)
+        try ledger.apply(inserting: [file])
+        XCTAssertEqual(try ledger.totals().failed, 0)
+        XCTAssertEqual(try ledger.totals().publishing, 1)
+        file.state = .failed
+        try ledger.apply(replacing: [file])
+        XCTAssertEqual(try ledger.totals().failed, 1)
+        XCTAssertEqual(try ledger.totals().publishing, 0)
+    }
+
+    /// Every row of a group, checking the limits that each query and page keeps.
+    private func results(_ group: FolderTransferResult.Group, in ledger: FolderLedger,
+                         live: FolderLiveFiles? = nil) throws -> [FolderTransferResult] {
+        var rows: [FolderTransferResult] = [], cursor: Int64? = 0
+        while let after = cursor {
+            let page = try ledger.results(in: group, after: after, stagedSkips: 0, live: live)
+            XCTAssertLessThanOrEqual(page.rows.count, 100)
+            if let next = page.next {
+                guard next > after else { XCTFail("The cursor did not move"); break }
+                XCTAssertLessThanOrEqual(next - after, 2000)
+            }
+            rows += page.rows
+            cursor = page.next
+        }
+        return rows
+    }
+
+    func testEachFileAndUnfinishedFolderIsInOneGroupWhoseCountMatchesItsRows() throws {
+        let ledger = try FolderLedger(directory: directory, create: true)
+        func file(_ path: String, _ state: FolderMember.State, _ problem: String? = nil) -> FolderMember {
+            let done = state == .complete || state == .confirmed
+            return FolderMember(path: path, kind: .file, size: 2, state: state, bytes: done ? 2 : 0, problem: problem, versionSize: 2)
+        }
+        let members = [FolderMember(path: "", kind: .directory, state: .complete, bytes: 3),
+                       file("done", .complete), file("refused", .failed, "No"), file("waiting", .pending),
+                       file("begun", .started), file("part", .writing, "Refused"), file("lost", .publishing), file("matched", .confirmed),
+                       FolderMember(path: "blocked", kind: .directory, state: .failed, problem: "Denied"),
+                       FolderMember(path: "blocked/sub", kind: .directory), FolderMember(path: "ready", kind: .directory, state: .complete)]
+        try ledger.apply(inserting: members)
+        func check(_ expected: [FolderTransferResult.Group: [String]], live: FolderLiveFiles?) throws {
+            for group in FolderTransferResult.Group.allCases where group != .skipped {
+                let rows = try results(group, in: ledger, live: live)
+                XCTAssertEqual(rows.map(\.path), expected[group] ?? [], "\(group)")
+                let page = try ledger.results(in: group, after: 0, stagedSkips: 4, live: live)
+                XCTAssertEqual(page.counts[group], rows.count, "\(group)")
+                XCTAssertEqual(page.counts.skipped, 7)
+                XCTAssertEqual(page.isLive, live != nil)
+            }
+        }
+        try check([.failed: ["refused", "blocked"], .unconfirmed: ["part", "lost"],
+                   .notFinished: ["waiting", "begun", "blocked/sub"], .completed: ["done", "matched"]], live: nil)
+        let live = FolderLiveFiles(inFlight: [members[5].id], retrying: [members[2].id])
+        try check([.failed: ["blocked"], .notFinished: ["refused", "waiting", "begun", "part", "lost", "blocked/sub"],
+                   .completed: ["done", "matched"]], live: live)
+        XCTAssertEqual(try results(.notFinished, in: ledger, live: live).filter(\.inFlight).map(\.path), ["part"])
+        let unconfirmed = try results(.unconfirmed, in: ledger)
+        XCTAssertEqual(unconfirmed.map(\.reason), ["Refused", nil])
+        XCTAssertEqual(unconfirmed.map(\.id), [members[5].id, members[6].id])
+        XCTAssertEqual(ledger.commits, 1)
+        // Only the counts, or a group without rows.
+        XCTAssertTrue(try ledger.results(in: nil, after: 0, stagedSkips: 0).rows.isEmpty)
+        XCTAssertNil(try ledger.results(in: .skipped, after: 0, stagedSkips: 0).next)
+        try ledger.close()
+        XCTAssertThrowsError(try ledger.results(in: nil, after: 0, stagedSkips: 0))
+    }
+
+    func testRareFailuresInALargeFolderAreFoundInOrderByShortQueries() throws {
+        let ledger = try FolderLedger(directory: directory, create: true)
+        // More than a page in a row at the middle, and one past each end of a query's range.
+        let failures = [1, 2000, 2001] + Array(25_000..<25_150) + [49_999, 50_000]
+        let failed = Set(failures)
+        for start in stride(from: 1, through: 50_000, by: 10_000) {
+            try ledger.apply(inserting: (start..<start + 10_000).map {
+                FolderMember(path: "file-\($0)", kind: .file, size: 1, state: failed.contains($0) ? .failed : .complete,
+                             bytes: failed.contains($0) ? 0 : 1)
+            })
+        }
+        XCTAssertEqual(try results(.failed, in: ledger).map(\.path), failures.map { "file-\($0)" })
+        XCTAssertEqual(try results(.completed, in: ledger).count, 50_000 - failures.count)
+        XCTAssertTrue(try results(.unconfirmed, in: ledger).isEmpty)
+    }
+
+    func testResultsKeepExactNamesAndListFilesBelowARefusedFolderInBothSchemas() throws {
+        for version in [1, 2] {
+            if version == 1 { try FolderLedgerFixture.createVersionOne(in: directory) }
+            let ledger = try FolderLedger(directory: directory, create: version == 2)
+            let names = ["Caf\u{E9}", "Cafe\u{301}", "blocked/inside"]
+            try ledger.apply(inserting: [.init(path: "", kind: .directory, state: .complete)] +
+                names.prefix(2).map { .init(path: $0, kind: .file, size: 1, state: .failed) } +
+                [.init(path: "blocked", kind: .directory, state: .failed), .init(path: names[2], kind: .file, size: 1)])
+            let failed = try results(.failed, in: ledger)
+            XCTAssertEqual(failed.map { Data($0.path.utf8) }, [names[0], names[1], "blocked"].map { Data($0.utf8) })
+            XCTAssertEqual(failed.map(\.isFolder), [false, false, true])
+            XCTAssertEqual(try results(.notFinished, in: ledger).map(\.path), [names[2]])
+            try ledger.close()
+            try files.removeItem(at: directory)
+        }
+    }
+
     func testPagingUsesStableInsertionOrderWithIndependentKindAndCompletionFilters() throws {
         let ledger = try FolderLedger(directory: directory, create: true)
         let entries = (0..<513).map { index in

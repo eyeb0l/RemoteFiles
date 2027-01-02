@@ -21,6 +21,8 @@ import RemoteFilesCore
     func remove(_ ids: Set<UUID>) throws
     func drainUploadInspection(for jobs: Set<UUID>) async
     func completedURL(_ id: UUID) throws -> URL
+    func results(_ id: UUID, in group: FolderTransferResult.Group?, after: Int64) async throws -> FolderTransferResults
+    func closeResults(_ id: UUID)
     func reviewUpload(_ id: UUID) async throws -> FolderUploadReview
     func discardUploadReview(_ jobID: UUID, reviewID: UUID?)
     func changes(on connection: UUID, in directory: String) -> Int

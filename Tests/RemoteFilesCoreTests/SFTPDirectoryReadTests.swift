@@ -874,7 +874,7 @@ final class SFTPDirectoryReadTests: XCTestCase {
             defer { try? ledger.close() }
             let blocked = try XCTUnwrap(ledger.member(path: "blocked"))
             XCTAssertEqual(blocked.state, .failed)
-            XCTAssertEqual(blocked.problem, phase == .changedSize ? RemoteResourceError.changed.localizedDescription
+            XCTAssertEqual(blocked.problem, phase == .changedSize ? FolderTransferWorker.changedSource
                                                                   : RemoteFileError.permissionDenied.localizedDescription)
         }
     }
@@ -1227,7 +1227,7 @@ final class SFTPDirectoryReadTests: XCTestCase {
             XCTAssertEqual(peer.versionDate, script.date)
             XCTAssertEqual(try Data(contentsOf: locations.partial(peer)), script.original)
         case .expire: XCTAssertEqual(file.problem, RemoteFileError.timedOut.localizedDescription)
-        case .reject: XCTAssertEqual(file.problem, RemoteResourceError.changed.localizedDescription)
+        case .reject: XCTAssertEqual(file.problem, FolderTransferWorker.changedSource)
         case .finalDate: XCTAssertEqual(file.problem, RemoteFileError.permissionDenied.localizedDescription)
         default: break
         }
@@ -1445,7 +1445,7 @@ final class SFTPDirectoryReadTests: XCTestCase {
             XCTAssertEqual(restored.items.first, row)
             XCTAssertEqual(row.state, .paused)
             XCTAssertTrue(row.canRetry)
-            XCTAssertEqual(row.failed, refused ? 1 : 0)
+            XCTAssertEqual(row.failed, 0, "An unconfirmed file isn't also a failed one")
             XCTAssertEqual(row.awaitingConfirmation, 1)
             XCTAssertEqual(row.completedFiles, 0)
             XCTAssertEqual(row.bytes, 0)
@@ -1545,7 +1545,7 @@ final class SFTPDirectoryReadTests: XCTestCase {
         XCTAssertEqual(restored.items.first, row)
         XCTAssertEqual(row.state, .failed)
         XCTAssertTrue(row.canRetry)
-        XCTAssertEqual(row.failed, 1)
+        XCTAssertEqual(row.failed, closing ? 0 : 1)
         XCTAssertEqual(row.awaitingConfirmation, closing ? 1 : 0)
         XCTAssertEqual(row.completedFiles, 0)
         XCTAssertEqual(row.bytes, 0)
@@ -1567,7 +1567,7 @@ final class SFTPDirectoryReadTests: XCTestCase {
                              : RemoteFileError.timedOut.localizedDescription
         XCTAssertEqual(member.problem, reason)
         XCTAssertEqual(row.message, member.path + " — " + reason)
-        XCTAssertEqual(try ledger.totals().failed, 1)
+        XCTAssertEqual(try ledger.totals().failed, closing ? 0 : 1)
         try ledger.close()
         if closing {
             restored.setForeground(true, sceneID: UUID())

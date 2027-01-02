@@ -807,18 +807,9 @@ actor FolderTransferWorker {
     private func snapshot() throws {
         let totals = try database.totals()
         guard totals.listedBytes <= budget else { throw FolderTransferFailure.space }
-        var summary = job
-        summary.files = totals.files
-        summary.completedFiles = totals.completedFiles
-        summary.unacknowledged = totals.publishing == 0 ? nil : totals.publishing
-        summary.matching = totals.confirmed == 0 ? nil : totals.confirmed
-        summary.bytes = totals.completedBytes
-        summary.totalBytes = totals.listedBytes
         guard totals.failed >= retryingPublication.count else { throw FolderTransferFailure.invalid }
-        summary.failed = totals.failed - retryingPublication.count
-        summary.skipped = totals.skipped + stagedSkips
-        summary.discoveryComplete = job.direction == .upload || (totals.directories > 0 && totals.completedDirectories == totals.directories)
-        try summary.validate()
+        var summary = try job.counting(totals, stagedSkips: stagedSkips)
+        summary.failed -= retryingPublication.count
         job = summary
     }
 
@@ -841,9 +832,21 @@ actor FolderTransferWorker {
         try await update(current, false)
     }
 
+    /// Nil before the ledger opens and after it closes.
+    func results(in group: FolderTransferResult.Group?, after: Int64, limit: Int) throws -> FolderTransferResults? {
+        // A finished file stays in flight until its commit.
+        let live = FolderLiveFiles(inFlight: Set(active.keys).union(dirty.map(\.id)), retrying: retryingPublication)
+        return try ledger?.results(in: group, after: after, limit: limit, stagedSkips: stagedSkips, live: live)
+    }
+
+    /// Retry keeps to the listed size and date, so it only works if those are still the same.
+    static let changedSource = "This file changed on the server after the folder was listed. If Retry doesn’t work, start a new folder transfer to get the current version."
+
     private func note(_ error: Error, for member: FolderMember) -> String {
         let reason: String
         switch error {
+        case RemoteResourceError.changed where job.direction == .download:
+            reason = Self.changedSource
         case RemoteUploadError.destinationExists, RemoteUploadError.destinationIsFolder:
             reason = "This name is already in use. The existing item was left untouched. Resolve the conflict on the server, then retry."
         default: reason = Self.diagnostic(error.localizedDescription, limit: 1024)
@@ -1993,7 +1996,8 @@ extension FolderTransferWorker {
         refused.problem = RemoteUploadError.refused.localizedDescription
         do {
             try database.apply(replacing: [refused])
-            if current == .publishing || phase == .failed { retryingPublication.insert(member.id) }
+            // A file still being written counts as unconfirmed, and never as failed.
+            if phase == .failed { retryingPublication.insert(member.id) }
             uploadPhases[member.id] = phase
         } catch {
             fatal = fatal ?? error

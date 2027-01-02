@@ -553,6 +553,12 @@ private actor EditorTestService: FakeFileService, KeyExchangeReporting, RemoteFi
         model.editorCovers = true
         XCTAssertFalse(root.wrappedValue); XCTAssertFalse(sheet.wrappedValue)
         model.editorCovers = false
+        let results = WindowErrorAlert(model: model, onSheet: true, onResults: true).presented
+        XCTAssertFalse(results.wrappedValue)
+        model.folderResultsCover = true
+        sheet.wrappedValue = false
+        XCTAssertFalse(sheet.wrappedValue); XCTAssertTrue(results.wrappedValue)
+        model.folderResultsCover = false
         sheet.wrappedValue = false
         XCTAssertNil(model.errorMessage)
     }
@@ -2746,6 +2752,8 @@ private actor FolderControlService: FolderTransferService {
     var removed: [UUID] = []
     var arrival: (UUID, RemotePathKey)?
     var export: URL?
+    var readResults: (@MainActor (FolderTransferResult.Group?, Int64) async throws -> FolderTransferResults)?
+    private(set) var closedResults: [UUID] = []
     var holdStop = false
     private var waiters: [CheckedContinuation<Void, Never>] = []
 
@@ -2831,6 +2839,10 @@ private actor FolderControlService: FolderTransferService {
         items.removeAll { ids.contains($0.id) }
     }
     func completedURL(_ id: UUID) throws -> URL { try XCTUnwrap(export) }
+    func results(_ id: UUID, in group: FolderTransferResult.Group?, after: Int64) async throws -> FolderTransferResults {
+        try await XCTUnwrap(readResults)(group, after)
+    }
+    func closeResults(_ id: UUID) { closedResults.append(id) }
     func changes(on connection: UUID, in directory: String) -> Int {
         guard let arrival, connection == arrival.0, RemotePathKey(directory) == arrival.1 else { return 0 }
         return 1
@@ -2924,6 +2936,84 @@ private actor FolderControlService: FolderTransferService {
         queue.items = [item]
         queue.reviewResult = review
         return (item, review)
+    }
+
+    private func failedPage(after: Int64, of total: Int, isLive: Bool = false) -> FolderTransferResults {
+        let end = min(Int(after) + 100, total)
+        return .init(counts: .init(failed: total), rows: (Int(after)..<end).map {
+            .init(id: UUID(), path: "\($0)", isFolder: false, size: 1, reason: "Refused", inFlight: false)
+        }, next: end < total ? Int64(end) : nil, isLive: isLive)
+    }
+
+    func testResultsAddPagesInOrderAndReplaceCountsWithAnError() async throws {
+        let queue = FolderQueueFixture(), loader = FolderResultsLoader(queue: queue, id: UUID(), group: .failed)
+        queue.readResults = { [self] _, after in failedPage(after: after, of: 250) }
+        await loader.follow()
+        XCTAssertEqual(loader.results?.rows.map(\.path), (0..<100).map(String.init))
+        XCTAssertTrue(loader.hasMore)
+        let first = loader.trigger
+        loader.showMore()
+        XCTAssertNotEqual(loader.trigger, first, "The screen's own task reads the next rows")
+        loader.showMore()
+        await loader.load()
+        XCTAssertEqual(loader.results?.rows.map(\.path), (0..<250).map(String.init))
+        XCTAssertFalse(loader.hasMore)
+
+        queue.readResults = { _, _ in throw RemoteFileError.unavailable("The record is damaged.") }
+        await loader.load()
+        XCTAssertNil(loader.results, "An unreadable record has no counts to show")
+        XCTAssertEqual(loader.problem, RemoteFileError.unavailable("The record is damaged.").localizedDescription)
+        queue.readResults = { _, _ in throw CancellationError() }
+        await loader.load()
+        XCTAssertNotNil(loader.problem)
+        let failed = loader.trigger
+        loader.tryAgain()
+        XCTAssertNotEqual(loader.trigger, failed)
+        queue.readResults = { [self] _, after in failedPage(after: after, of: 1) }
+        await loader.load()
+        XCTAssertEqual(loader.results?.rows.count, 1)
+        XCTAssertNil(loader.problem)
+    }
+
+    func testALateResultsReadCannotReplaceANewerOne() async throws {
+        let queue = FolderQueueFixture(), loader = FolderResultsLoader(queue: queue, id: UUID(), group: .failed)
+        let gate = AsyncStream<Void>.makeStream()
+        queue.readResults = { [self] _, after in
+            for await _ in gate.stream {}
+            return failedPage(after: after, of: 9)
+        }
+        let late = Task.immediate { await loader.load() }
+        queue.readResults = { [self] _, after in failedPage(after: after, of: 2) }
+        await loader.load()
+        gate.continuation.finish()
+        await late.value
+        XCTAssertEqual(loader.results?.counts.failed, 2)
+    }
+
+    func testLiveResultsReloadUntilTheTransferStops() async throws {
+        let queue = FolderQueueFixture(), loader = FolderResultsLoader(queue: queue, id: UUID(), group: .failed)
+        var reads = 0
+        queue.readResults = { [self] _, after in
+            reads += 1
+            return failedPage(after: after, of: reads, isLive: reads < 2)
+        }
+        await loader.follow()
+        XCTAssertEqual(reads, 2)
+        XCTAssertEqual(loader.results?.counts.failed, 2)
+    }
+
+    func testResultsReloadWhenTheTransferOrTheForegroundChanges() async throws {
+        let queue = FolderQueueFixture(), id = UUID()
+        queue.activate(id, on: server)
+        let loader = FolderResultsLoader(queue: queue, id: id), running = loader.trigger
+        XCTAssertFalse(running.isForeground)
+        queue.items[0].message = "Progress"
+        XCTAssertEqual(loader.trigger, running, "Progress must not restart a live read")
+        queue.setForeground(true, sceneID: UUID())
+        let returned = loader.trigger
+        XCTAssertNotEqual(returned, running)
+        queue.activeID = nil
+        XCTAssertNotEqual(loader.trigger, returned)
     }
 
     func testOnlyExplicitConsentSubmitsTheReviewedNamesAndKeysOnce() async throws {

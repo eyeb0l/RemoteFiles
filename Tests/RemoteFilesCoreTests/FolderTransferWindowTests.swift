@@ -1826,6 +1826,7 @@ final class FolderTransferWindowTests: XCTestCase {
             }
             // The saved refusals are not failures while the files can still finish.
             XCTAssertEqual(manager.items.first?.failed, 0)
+            try await checkNothingFailed(in: manager)
             let during = await server.attempts
             XCTAssertTrue(during.values.allSatisfy { $0 == 1 }, "No retry before the last upload is done")
             await server.releaseAll()
@@ -1844,6 +1845,23 @@ final class FolderTransferWindowTests: XCTestCase {
         }
     }
 
+    /// A refused file waiting for its second try is listed with the other unfinished ones.
+    private func checkNothingFailed(in manager: FolderTransferManager) async throws {
+        let job = try XCTUnwrap(manager.items.first)
+        let failed = try await manager.results(job.id, in: .failed)
+        XCTAssertTrue(failed.isLive)
+        XCTAssertTrue(failed.rows.isEmpty)
+        XCTAssertEqual(failed.counts.failed, 0)
+        var rows = 0, cursor: Int64? = 0
+        while let after = cursor {
+            let page = try await manager.results(job.id, in: .notFinished, after: after)
+            rows += page.rows.count
+            cursor = page.next
+            XCTAssertEqual(page.counts.notFinished + page.counts.completed, job.files)
+            if cursor == nil { XCTAssertEqual(rows, page.counts.notFinished) }
+        }
+    }
+
     func testARefusedUploadIsNotCountedAsFailedBeforeItIsSetAside() async throws {
         let server = WindowServer(count: 100, bytes: 1024, handles: 64)
         await server.holdRefusals()
@@ -1856,6 +1874,7 @@ final class FolderTransferWindowTests: XCTestCase {
         await server.releaseHeld(1)
         try await waitUntil { manager.items.first?.completedFiles == 1 }
         XCTAssertEqual(manager.items.first?.failed, 0)
+        try await checkNothingFailed(in: manager)
         await server.releaseAll()
         try await waitUntil { manager.activeID == nil }
         XCTAssertEqual(manager.items.first?.state, .completed, manager.items.first?.message ?? "")

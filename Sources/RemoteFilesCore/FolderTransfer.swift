@@ -87,6 +87,27 @@ public struct FolderTransfer: Identifiable, Codable, Equatable, Sendable {
         !isRetiring && prepared && [.paused, .cancelled, .interrupted, .failed].contains(state)
     }
 
+    /// Preparation writes the ledger in batches, and removal deletes it.
+    public var hasResults: Bool { prepared && !isRetiring }
+    /// Nothing else can be sent while a file is unconfirmed.
+    public var canRetryFailed: Bool { canRetry && failed > 0 && awaitingConfirmation == 0 }
+
+    /// This row with the totals that its ledger holds.
+    func counting(_ totals: FolderLedger.Totals, stagedSkips: Int) throws -> FolderTransfer {
+        var job = self
+        job.files = totals.files
+        job.completedFiles = totals.completedFiles
+        job.unacknowledged = totals.publishing == 0 ? nil : totals.publishing
+        job.matching = totals.confirmed == 0 ? nil : totals.confirmed
+        job.bytes = totals.completedBytes
+        job.totalBytes = totals.listedBytes
+        job.failed = totals.failed
+        job.skipped = totals.skipped + stagedSkips
+        job.discoveryComplete = direction == .upload || (totals.directories > 0 && totals.completedDirectories == totals.directories)
+        try job.validate()
+        return job
+    }
+
     init(id: UUID = UUID(), profile: ConnectionProfile, name: String, remotePath: String, direction: Direction,
          state: State = .preparing, files: Int = 0, completedFiles: Int = 0, skipped: Int = 0, failed: Int = 0,
          bytes: UInt64 = 0, totalBytes: UInt64 = 0, discoveryComplete: Bool = false, message: String? = nil,
